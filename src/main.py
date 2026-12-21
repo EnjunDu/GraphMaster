@@ -1,0 +1,552 @@
+import os
+import json
+import argparse
+import torch
+import re
+import logging
+import time
+
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+    TextGenerationPipeline,
+    AutoProcessor,
+    set_seed,
+)
+
+from manager_agent import ManagerAgent, save_enhanced_data_to_file
+from sentence_transformers import SentenceTransformer
+from perception_agent import GraphPerceptionAgent
+from enhancement_agent import GraphEnhancementAgent
+from evaluation_agent import GraphEvaluationAgent
+
+def chat_pipeline(pipeline, direct):
+    tokenizer = pipeline.tokenizer
+
+    def generate(prompt, **kwargs):
+        prefix = ""
+        if getattr(tokenizer, "chat_template", None):
+            if direct and prompt.startswith("As a graph evaluation agent"):
+                prefix = '{"new_node_1": '
+            elif direct and prompt.startswith("# Graph Data Augmentation Task"):
+                prefix = '[{"node_id": "new_node_1", "label": '
+            elif direct and prompt.startswith("As graph manager"):
+                prefix = "Mode: "
+            prompt = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
+                                                   tokenize=False, add_generation_prompt=True)
+            if direct:
+                prompt += "</think>\n\n" if prompt.rstrip().endswith("<think>") else "<think>\n\n</think>\n\n"
+        kwargs["return_full_text"] = False
+        output = pipeline(prompt + prefix, **kwargs)
+        completion = output[0]["generated_text"].split("</think>")[-1].strip()
+        if (prefix.startswith("[") and completion.startswith("[")) or (
+                prefix.startswith("{") and completion.startswith("{")):
+            prefix = ""
+        output[0]["generated_text"] = prefix + completion
+        return output
+
+    return generate
+
+
+def main():
+    main_logger, result_logger = setup_logging()
+    parser = argparse.ArgumentParser(
+        description="GraphMaster: A RAG-Based Multi-Agent Framework for Text-Attributed Graph Synthesis"
+    )
+    parser.add_argument(
+        "--gpu",
+        type=str,
+        default=os.environ.get("CUDA_VISIBLE_DEVICES", "0"),
+        help="Comma-separated list of GPU indices to be used",
+    )
+    parser.add_argument(
+        "--cache_dir",
+        type=str,
+        default="../models",
+        help="HF model cache directory",
+    )
+    parser.add_argument(
+        "--max_tokens",
+        type=int,
+        default=9196,
+        help="Max new tokens for generation",
+    )
+    parser.add_argument(
+        "--max_iterations",
+        type=int,
+        default=15,
+        help="Max iteration loops for enhancement-evaluation",
+    )
+    parser.add_argument(
+        "--data_file",
+        type=str,
+        default="../data/SubCora.json",
+        help="Path to the input data file",
+    )
+    parser.add_argument(
+        "--llm_model",
+        type=str,
+        default="QwQ",
+        help=(
+            "Available options: "
+            "QwQ, Deepseek, Qwen (Qwen1.5-32B), LLaMA (Samantha-1.1-llama-33b), "
+            "Qwen3VL (local Qwen3-VL-8B-Instruct), or custom HF/local path"
+        ),
+    )
+    parser.add_argument(
+        "--hf_token",
+        type=str,
+        default=None,
+        help="Hugging Face token for accessing gated models",
+    )
+    parser.add_argument("--early_stopping", type=int, default=10)
+    parser.add_argument("--coverage", action="store_true")
+    parser.add_argument(
+        "--enhancement_mode",
+        type=str,
+        default=None,
+        choices=["semantic", "topological", None],
+        help="Choose enhancement mode: 'semantic' or 'topological' or None (auto-decide by agent)",
+    )
+    parser.add_argument(
+        "--target_label",
+        type=int,
+        default=None,
+        help="Which label to augment if mode is 'topological'",
+    )
+    parser.add_argument(
+        "--label_target_size",
+        type=int,
+        default=0,
+        help="Desired total number of data for that label after augmentation (if mode is 'topological')",
+    )
+    parser.add_argument(
+        "--top_percent",
+        type=float,
+        default=0.1,
+        help="Percentage of nodes to sample from the highest PPR score community",
+    )
+    parser.add_argument(
+        "--sample_size",
+        type=int,
+        default=30,
+        help="Number of nodes to sample from the highest PPR score community",
+    )
+    parser.add_argument("--encoder", default="sentence-transformers/all-mpnet-base-v2")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--direct", action=argparse.BooleanOptionalAction, default=None)
+    args = parser.parse_args()
+
+    model_key = (
+        args.llm_model.lower()
+        .replace("-", "")
+        .replace("32b", "")
+        .replace("33b", "")
+    )
+
+    model_mapping = {
+        "qwq": "Qwen/QwQ-32B",
+        "deepseek": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+        "qwen": "Qwen/Qwen1.5-32B",
+        "llama": "cognitivecomputations/samantha-1.1-llama-33b",
+        "qwen3vl": "/apdcephfs_hldy_303551921/share_303551921/hunyuan/common/Qwen3-VL-8B-Instruct/",
+    }
+
+    if model_key in model_mapping:
+        args.model_name = model_mapping[model_key]
+        main_logger.info(f"[main] Using model: {args.model_name}")
+    else:
+        if "/" in args.llm_model:
+            args.model_name = args.llm_model
+            main_logger.info(f"[main] Using custom model path: {args.model_name}")
+        else:
+            valid_options = ", ".join(model_mapping.keys())
+            main_logger.error(
+                f"[main] Unknown model option: {args.llm_model}. Valid options: {valid_options}"
+            )
+            main_logger.info("[main] Defaulting to QwQ-32B...")
+            args.model_name = model_mapping["qwq"]
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
+    set_seed(args.seed)
+
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    main_logger.info(f"[main] Visible devices: {visible_devices}")
+    main_logger.info(f"[main] CUDA device count: {torch.cuda.device_count()}")
+    for i in range(torch.cuda.device_count()):
+        main_logger.info(
+            f"[main] GPU {i}: {torch.cuda.get_device_name(i)}, "
+            f"Free: {torch.cuda.mem_get_info(i)[0]/1024**3:.2f} GiB, "
+            f"Total: {torch.cuda.mem_get_info(i)[1]/1024**3:.2f} GiB"
+        )
+
+
+
+    use_qwen3_vl = "qwen3-vl-8b-instruct" in args.model_name.lower()
+
+    if use_qwen3_vl:
+        main_logger.info("[main] Detected Qwen3-VL-8B-Instruct, loading with AutoProcessor + AutoModelForVision2Seq(trust_remote_code=True)...")
+
+        from transformers import AutoModelForVision2Seq
+        processor = AutoProcessor.from_pretrained(
+            args.model_name,
+            trust_remote_code=True,
+        )
+
+        model = AutoModelForVision2Seq.from_pretrained(
+            args.model_name,
+            trust_remote_code=True,
+            device_map="auto",
+            torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        )
+
+        tokenizer = processor.tokenizer
+        text_generation_pipeline = TextGenerationPipeline(
+            model=model,
+            tokenizer=tokenizer,
+        )
+
+        main_logger.info("[main] Qwen3-VL model and processor loaded successfully.")
+    else:
+        main_logger.info("[main] Loading generic CausalLM model and tokenizer...")
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.model_name,
+            cache_dir=args.cache_dir,
+            token=args.hf_token,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model_name,
+            cache_dir=args.cache_dir,
+            token=args.hf_token,
+            device_map="auto",
+            torch_dtype="auto" if torch.cuda.is_available() else torch.float32,
+        )
+        text_generation_pipeline = TextGenerationPipeline(
+            model=model,
+            tokenizer=tokenizer,
+        )
+        main_logger.info("[main] Model and tokenizer loaded successfully.")
+
+    main_logger.info(
+        "[main] Initializing PerceptionAgent for retrieval component..."
+    )
+    if args.direct is None:
+        args.direct = "qwq" in args.model_name.lower()
+    text_generation_pipeline = chat_pipeline(text_generation_pipeline, args.direct)
+    perception_agent = GraphPerceptionAgent(
+        data_file=args.data_file,
+        llm_pipeline=text_generation_pipeline,
+        max_new_tokens=args.max_tokens,
+        top_percent=args.top_percent,
+        sample_size=args.sample_size,
+        encoder=SentenceTransformer(args.encoder, cache_folder=args.cache_dir),
+    )
+
+    main_logger.info("[main] Initializing EnhancementAgent for generation component...")
+    enhancement_agent = GraphEnhancementAgent(
+        text_generation_pipeline=text_generation_pipeline,
+        max_new_tokens=args.max_tokens,
+    )
+
+    main_logger.info("[main] Initializing EvaluationAgent for verification component...")
+    evaluation_agent = GraphEvaluationAgent(
+        text_generation_pipeline=text_generation_pipeline,
+        max_new_tokens=args.max_tokens,
+    )
+
+    main_logger.info(
+        f"[main] Initializing ManagerAgent with enhancement_mode={args.enhancement_mode}..."
+    )
+    manager_agent = ManagerAgent(
+        text_generation_pipeline=text_generation_pipeline,
+        perception_agent=perception_agent,
+        enhancement_agent=enhancement_agent,
+        evaluation_agent=evaluation_agent,
+        data_file=args.data_file,
+        enhancement_mode=args.enhancement_mode,
+        target_label=args.target_label,
+        label_target_size=args.label_target_size,
+        coverage=args.coverage,
+    )
+
+    main_logger.info(
+        "[main] Starting GraphMaster RAG-based iterative enhancement loop..."
+    )
+    iteration = 0
+    continue_flag = True
+    current_data_str = None
+
+
+    main_logger.info("[main] Generating baseline environment report...")
+    baseline_report = perception_agent.generate_environment_report(
+        require_label_distribution=True
+    )
+    result_logger.info(
+        f"********* BASELINE STATE *********\n{baseline_report}\n"
+    )
+
+    while continue_flag and iteration < args.max_iterations:
+        main_logger.info(f"\n[main] --- Iteration {iteration + 1} ---")
+        main_logger.info(
+            f"[main] Current enhancement mode: {manager_agent.enhancement_mode}"
+        )
+
+        evaluated_data_str, continue_flag = manager_agent.run_manager_pipeline(
+            early_stopping=args.early_stopping,
+            current_iteration=iteration,
+            current_data_str=current_data_str,
+        )
+
+        if not evaluated_data_str.strip():
+            main_logger.info(
+                "[main] No valid enhancement data obtained. Stopping iterations."
+            )
+            break
+
+        cleaned_data_str = evaluated_data_str
+        main_logger.info(
+            f"[main] Cleaned JSON data at iteration {iteration + 1}"
+        )
+
+        current_mode = manager_agent.enhancement_mode
+
+        result_logger.info(
+            f"**************** ITERATION {iteration+1} ****************"
+        )
+        result_logger.info(f"Mode: {current_mode}")
+        result_logger.info(
+            f"Adaptive Weights: Semantic={manager_agent.lambda_sem:.2f}, "
+            + f"Structural={manager_agent.lambda_struct:.2f}, "
+            + f"Balance={manager_agent.lambda_bal:.2f}"
+        )
+        result_logger.info(f"Enhanced Data: {cleaned_data_str}")
+
+        current_data_str = cleaned_data_str
+
+        iteration += 1
+
+        if not continue_flag:
+            main_logger.info(
+                "[main] ManagerAgent indicates optimization convergence."
+            )
+            break
+
+    main_logger.info("[main] Generating final environment report...")
+    final_report = perception_agent.generate_environment_report(
+        require_label_distribution=True
+    )
+
+    result_logger.info(
+        f"********* FINAL STATE AFTER {iteration} ITERATIONS *********"
+    )
+    result_logger.info(
+        f"Final Enhancement Mode: {manager_agent.enhancement_mode}"
+    )
+    result_logger.info(f"Final Report: {final_report}")
+
+    main_logger.info(
+        "[main] GraphMaster RAG-based enhancement pipeline completed successfully."
+    )
+
+
+def ensure_model_downloaded(model_name, cache_dir, token=None):
+    """
+    Checks if the specified model exists in cache_dir,
+    downloads it if not. Supports using token for gated models.
+    """
+    logger = logging.getLogger("main_logger")
+
+    if os.path.isabs(model_name) or model_name.startswith("."):
+        logger.info(
+            f"[ensure_model_downloaded] Treating '{model_name}' as a local path. Skipping HF download."
+        )
+        return
+
+    model_path = os.path.join(
+        cache_dir, "models--" + model_name.replace("/", "--")
+    )
+    if not os.path.exists(model_path):
+        logger.info(
+            f"[ensure_model_downloaded] Model not found in cache: {model_path}, downloading..."
+        )
+        try:
+            token_kwargs = {"token": token} if token else {}
+
+            logger.info(
+                f"[ensure_model_downloaded] Downloading tokenizer for {model_name}..."
+            )
+            AutoTokenizer.from_pretrained(
+                model_name,
+                cache_dir=cache_dir,
+                **token_kwargs,
+            )
+
+            logger.info(
+                f"[ensure_model_downloaded] Downloading model for {model_name}..."
+            )
+            AutoModelForCausalLM.from_pretrained(
+                model_name,
+                cache_dir=cache_dir,
+                **token_kwargs,
+            )
+
+            logger.info(
+                "[ensure_model_downloaded] Model downloaded successfully."
+            )
+        except Exception as e:
+            logger.error(
+                f"[ensure_model_downloaded] Error downloading model: {e}"
+            )
+
+            if (
+                "token" in str(e).lower()
+                or "permission" in str(e).lower()
+                or "access" in str(e).lower()
+            ):
+                logger.error(
+                    "\n[ensure_model_downloaded] AUTHENTICATION ERROR: This model requires Hugging Face authentication."
+                )
+                logger.error("[ensure_model_downloaded] Please:")
+                logger.error(
+                    "  1. Request access to this model on huggingface.co"
+                )
+                logger.error(
+                    "  2. Run 'huggingface-cli login' in your terminal"
+                )
+                logger.error(
+                    "  3. Or add --hf_token YOUR_TOKEN to your command line arguments\n"
+                )
+            raise
+    else:
+        logger.info(
+            f"[ensure_model_downloaded] Model found in cache: {model_path}. Skipping download."
+        )
+
+
+def create_enhanced_file(data_file, enhanced_file):
+    """
+    Creates a copy of the data file and saves it as enhanced_file.
+    """
+    if not os.path.exists(data_file):
+        logging.error(
+            f"[create_enhanced_file] Error: {data_file} file does not exist!"
+        )
+        return
+
+    with open(data_file, "r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    with open(enhanced_file, "w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=4)
+
+
+def update_enhanced_data(enhanced_data_file, cleaned_data_str):
+    """
+    Updates the enhanced data file by APPENDING new nodes to existing data
+    
+    Args:
+        enhanced_data_file: Path to the enhanced data JSON file
+        cleaned_data_str: Cleaned JSON data as string (NEW nodes only)
+    """
+    return save_enhanced_data_to_file(enhanced_data_file, cleaned_data_str)
+
+
+def reformat_json_str(content):
+    """
+    Converts messy JSON string to standard format.
+    """
+    objs = fix_messy_json(content)
+    return json.dumps(objs, ensure_ascii=False, indent=4)
+
+
+def fix_messy_json(content):
+    """
+    Extract a valid JSON array from LLM output.
+    """
+    logger = logging.getLogger("main_logger")
+
+    if not isinstance(content, str) or not content:
+        logger.error("[fix_messy_json] Empty or invalid content")
+        return []
+
+    text = content.strip()
+
+    if text.startswith("```"):
+        lines = text.split('\n')
+        if lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = '\n'.join(lines).strip()
+
+    flag = "here are the generated datasets:"
+    idx = text.lower().find(flag.lower())
+    if idx != -1:
+        text = text[idx + len(flag):].strip()
+
+    start = text.find("[")
+    end = text.rfind("]")
+    
+    if start == -1 or end == -1 or end <= start:
+        logger.error("[fix_messy_json] No valid JSON array found")
+        logger.error(f"Content (first 300 chars): {content[:300]}")
+        return []
+
+    json_str = text[start:end + 1]
+
+    try:
+        data = json.loads(json_str)
+        if not isinstance(data, list):
+            logger.error(f"[fix_messy_json] Parsed data is not a list: {type(data)}")
+            return []
+        return data
+    except json.JSONDecodeError as e:
+        logger.error(f"[fix_messy_json] JSON parsing failed: {e}")
+        logger.error(f"Failed JSON (first 500 chars): {json_str[:500]}")
+        return []
+
+
+def setup_logging():
+    os.makedirs("./log", exist_ok=True)
+    os.makedirs("./log/log_main", exist_ok=True)
+    os.makedirs("./log/log_result", exist_ok=True)
+    timestamp = time.strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"
+    main_logger = logging.getLogger("main_logger")
+    main_logger.setLevel(logging.INFO)
+    main_log_file = f"./log/log_main/{timestamp}.log"
+    main_handler = logging.FileHandler(
+        main_log_file, mode="w", encoding="utf-8"
+    )
+    main_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    )
+    main_logger.addHandler(main_handler)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    )
+    main_logger.addHandler(console_handler)
+
+    result_logger = logging.getLogger("result_logger")
+    result_logger.setLevel(logging.INFO)
+    result_log_file = f"./log/log_result/enhancement_{timestamp}.log"
+    result_handler = logging.FileHandler(
+        result_log_file, mode="w", encoding="utf-8"
+    )
+    result_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    )
+
+    result_console_handler = logging.StreamHandler()
+    result_console_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    )
+    result_logger.addHandler(result_handler)
+    result_logger.addHandler(result_console_handler)
+
+    return main_logger, result_logger
+
+
+if __name__ == "__main__":
+    main()

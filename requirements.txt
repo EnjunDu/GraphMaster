@@ -1,0 +1,9 @@
+accelerate
+networkx==3.4.2
+numpy==2.2.4
+python_louvain==0.16
+scikit_learn==1.6.1
+scipy==1.15.2
+sentence_transformers==3.4.1
+torch==2.5.1
+transformers==4.48.1
