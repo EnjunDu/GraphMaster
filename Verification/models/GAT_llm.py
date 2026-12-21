@@ -20,6 +20,9 @@ def adjacency_to_edge_index(adj):
     """
     if not isinstance(adj, sp.coo_matrix):
         adj = sp.coo_matrix(adj)
+    adj = adj.copy()
+    adj.setdiag(1)
+    adj.sum_duplicates()
     row = torch.from_numpy(adj.row).long()
     col = torch.from_numpy(adj.col).long()
     return torch.stack([row, col], dim=0)
@@ -73,8 +76,8 @@ class MyGraphAttentionLayer(nn.Module):
         col = edge_index[1]
 
         # Compute attention scores
-        alpha_src = (x[row] * self.a_src).sum(dim=-1)  # [E, num_heads]
-        alpha_dst = (x[col] * self.a_dst).sum(dim=-1)  # [E, num_heads]
+        alpha_src = (x * self.a_src).sum(dim=-1)[row]  # [E, num_heads]
+        alpha_dst = (x * self.a_dst).sum(dim=-1)[col]  # [E, num_heads]
         alpha = self.leakyrelu(alpha_src + alpha_dst)
 
         # Group-wise softmax
@@ -98,42 +101,21 @@ class MyGraphAttentionLayer(nn.Module):
         """
         Group softmax on 'row'. shape: alpha=[E, num_heads].
         """
+        index = row[:, None].expand_as(alpha)
+        maxima = alpha.new_full((N, alpha.size(1)), -torch.inf)
+        maxima.scatter_reduce_(0, index, alpha.detach(), reduce="amax")
+        values = (alpha - maxima[row]).exp()
         if scatter_add is None:
             # fallback
-            alpha_out = torch.zeros_like(alpha)
-            alpha_np = alpha.detach().cpu().numpy()
-            row_np = row.detach().cpu().numpy()
-            for i in range(N):
-                mask = (row_np == i)
-                if not np.any(mask):
-                    continue
-                sub_alpha = alpha_np[mask]
-                sub_alpha = sub_alpha - np.max(sub_alpha, axis=0, keepdims=True)
-                sub_alpha = np.exp(sub_alpha)
-                sub_sum = np.sum(sub_alpha, axis=0, keepdims=True)
-                sub_alpha = sub_alpha / (sub_sum + 1e-9)
-                alpha_out[mask] = torch.from_numpy(sub_alpha).to(alpha.device)
-            return alpha_out
+            totals = torch.zeros_like(maxima).index_add_(0, row, values)
         else:
-            alpha = alpha - alpha.max(dim=0, keepdim=True)[0]
-            alpha = alpha.exp()
-            alpha_sum = scatter_add(alpha, row, dim=0, dim_size=N)
-            return alpha / (alpha_sum[row] + 1e-9)
+            totals = scatter_add(values, row, dim=0, dim_size=N)
+        return values / totals[row].clamp_min(torch.finfo(values.dtype).tiny)
 
     def message_passing(self, x, alpha, edge_index):
-        row = edge_index[0]
-        col = edge_index[1]
+        row, col = edge_index
         out = torch.zeros_like(x)
-        if scatter_add is None:
-            E = alpha.size(0)
-            for e in range(E):
-                i = row[e].item()
-                j = col[e].item()
-                out[i] += alpha[e].unsqueeze(-1) * x[j]
-        else:
-            agg = alpha.unsqueeze(-1) * x[col]
-            out = scatter_add(agg, row, dim=0, dim_size=x.size(0))
-        return out
+        return out.index_add_(0, row, alpha.unsqueeze(-1) * x[col])
 
 
 class GAT_model(nn.Module):
@@ -193,10 +175,12 @@ class GAT(object):
         print_progress=True,
         attn_drop=0.25,
         negative_slope=0.2,
-        dropedge=0.0
+        dropedge=0.0,
+        patience=0,
+        class_weight=0.0
     ):
         if cuda >= 0 and torch.cuda.is_available():
-            self.device = torch.device(f'cuda:{cuda%8}')
+            self.device = torch.device(f'cuda:{cuda}')
             torch.cuda.manual_seed(seed)
         else:
             self.device = torch.device('cpu')
@@ -209,7 +193,7 @@ class GAT(object):
         self.test_nid = tvt_nids['test']
         self.edge_index = adjacency_to_edge_index(adj).to(self.device)
         self.edge_index_eval = adjacency_to_edge_index(adj_eval).to(self.device)
-        self.n_class = labels.max().item() + 1
+        self.n_class = labels[self.train_nid].max().item() + 1
 
         # define heads
         heads = [8] * n_layers + [1]
@@ -228,17 +212,25 @@ class GAT(object):
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=weight_decay)
         self.epochs = epochs
         self.print_progress = print_progress
+        self.patience = patience
+        self.class_weight = class_weight
         self.dropedge = dropedge  # not used here, but consistent with other models
 
-    def fit(self):
-        best_val_f1 = 0.0
+    def fit(self, validation_only=False):
+        counts = self.labels[self.train_nid].bincount(minlength=self.n_class).float()
+        weights = counts.clamp_min(1).pow(-self.class_weight)
+        best_val_f1 = -1.0
         best_test_acc, best_test_prec, best_test_rec, best_test_f1 = 0, 0, 0, 0
         best_epoch = 0
 
         for epoch in range(self.epochs):
             self.model.train()
-            logits = self.model(self.edge_index, self.features)
-            loss = F.cross_entropy(logits[self.train_nid], self.labels[self.train_nid])
+            edges = self.edge_index
+            if self.dropedge:
+                keep = (edges[0] == edges[1]) | (torch.rand(edges.size(1), device=self.device) >= self.dropedge)
+                edges = edges[:, keep]
+            logits = self.model(edges, self.features)
+            loss = F.cross_entropy(logits[self.train_nid], self.labels[self.train_nid], weight=weights)
             self.optimizer.zero_grad()
             loss.backward()
             self.optimizer.step()
@@ -252,11 +244,17 @@ class GAT(object):
             if val_f1 > best_val_f1:
                 best_val_f1 = val_f1
                 best_epoch = epoch
-                test_acc, test_prec, test_rec, test_f1 = self.eval_node_cls(logits_eval[self.test_nid], self.labels[self.test_nid])
-                best_test_acc, best_test_prec, best_test_rec, best_test_f1 = test_acc, test_prec, test_rec, test_f1
+                best_logits = logits_eval
+            elif self.patience and epoch - best_epoch >= self.patience:
+                break
 
-            print(f"Epoch [{epoch+1}/{self.epochs}] loss={loss.item():.4f}, val_f1={val_f1:.4f}")
-        
+            if self.print_progress:
+                print(f"Epoch [{epoch+1}/{self.epochs}] loss={loss.item():.4f}, val_f1={val_f1:.4f}")
+
+        if validation_only:
+            return self.eval_node_cls(best_logits[self.val_nid], self.labels[self.val_nid])
+        best_test_acc, best_test_prec, best_test_rec, best_test_f1 = self.eval_node_cls(
+            best_logits[self.test_nid], self.labels[self.test_nid])
         if self.print_progress:
             print("Final test results:")
             print(f"  Acc: {best_test_acc:.4f}, Prec: {best_test_prec:.4f}, Rec: {best_test_rec:.4f}, F1: {best_test_f1:.4f}")

@@ -14,6 +14,62 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_sc
 # =======================
 # 1. The overall class of the model (not using DGL)
 # =======================
+def connect_synthetic_nodes(adj, features, original_count, neighbors):
+    if not neighbors or original_count == len(features):
+        return adj
+    if not 0 < original_count < len(features) or neighbors < 0:
+        raise ValueError("Invalid synthetic node range or neighbor count")
+    adj = adj.tocsr()
+    graph = adj[:original_count, :original_count].copy()
+    graph.setdiag(0)
+    graph.eliminate_zeros()
+    degree = np.asarray(graph.sum(1)).ravel()
+    proposals = adj[original_count:, :original_count]
+    common = (proposals @ graph).toarray() / np.maximum(1, np.asarray(proposals.sum(1)))
+    x = F.normalize(features.float(), dim=1)
+    similarity = (x[original_count:] @ x[:original_count].T).detach().cpu().numpy()
+    scores = 0.6 * similarity + 0.3 * common + 0.1 * degree / max(float(degree.max()), 1.0)
+    scores[similarity <= 0] = -np.inf
+    scores[proposals.nonzero()] = -np.inf
+    k = min(neighbors, original_count)
+    top = np.argpartition(-scores, k - 1, axis=1)[:, :k]
+    rows = np.repeat(np.arange(len(x) - original_count), k)
+    cols = top.ravel()
+    values = scores[rows, cols]
+    keep = np.isfinite(values)
+    links = sp.csr_matrix((1 / (1 + np.exp(-values[keep])),
+                           (rows[keep] + original_count, cols[keep])), shape=adj.shape)
+    return adj.maximum(links.maximum(links.T))
+
+
+def semantic_graph(adj, features, neighbors=0, edge_power=0.0):
+    if not neighbors and not edge_power:
+        return adj
+    x = F.normalize(features.float(), dim=1)
+    graph = sp.coo_matrix(adj, dtype=np.float32, copy=True)
+    if edge_power:
+        for i in range(0, graph.nnz, 8192):
+            part = slice(i, i + 8192)
+            sim = (x[graph.row[part]] * x[graph.col[part]]).sum(1)
+            graph.data[part] *= sim.clamp(0, 1).pow(edge_power).cpu().numpy()
+        graph.eliminate_zeros()
+    graph = graph.tocsr()
+    k = min(neighbors, x.size(0) - 1)
+    if not k:
+        return graph
+    edges = []
+    for i in range(0, len(x), 512):
+        scores = x[i:i + 512] @ x.T
+        scores[:, i:i + len(scores)].fill_diagonal_(-torch.inf)
+        values, indices = scores.topk(k, dim=1)
+        edges.append((values.clamp_min(0).square(), indices))
+    weights, indices = (torch.cat(items).flatten().cpu().numpy() for items in zip(*edges))
+    rows = np.arange(len(x)).repeat(k)
+    links = sp.csr_matrix((weights, (rows, indices)), shape=graph.shape)
+    links.eliminate_zeros()
+    return graph.maximum(links.maximum(links.T))
+
+
 class GCN(object):
     def __init__(self,
                  adj,
@@ -30,10 +86,24 @@ class GCN(object):
                  weight_decay=5e-4,
                  dropout=0.5,
                  print_progress=True,
-                 dropedge=0):
+                 dropedge=0,
+                 patience=0,
+                 self_loop_weight=1.0,
+                 class_weight=0.0,
+                 neighbor_mix=None,
+                 propagation="none",
+                 logit_adjust=0.0):
         """
         The parameters are basically the same as before, except that the dependency on DGLGraph is removed, and the logic of L1 normalization for 1433/3703 dimensional features is removed.
         """
+        if neighbor_mix is not None and not 0 < neighbor_mix < 1:
+            raise ValueError("neighbor_mix must be between zero and one")
+        self.neighbor_mix = neighbor_mix
+        self.propagation = propagation
+        self.logit_adjust = logit_adjust
+        self.patience = patience
+        self.self_loop_weight = self_loop_weight
+        self.class_weight = class_weight
         self.t = time.time()               # Recording start time
         self.lr = lr                       # learning rate
         self.weight_decay = weight_decay   # L2 regularization coefficient
@@ -44,10 +114,10 @@ class GCN(object):
         # Configure compute devices (CPU/GPU)
         if not torch.cuda.is_available():
             cuda = -1
-        self.device = torch.device(f'cuda:{cuda%8}' if cuda >= 0 else 'cpu')
+        self.device = torch.device(f'cuda:{cuda}' if cuda >= 0 else 'cpu')
 
         # Set random seed
-        if seed > 0:
+        if seed >= 0:
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
@@ -86,7 +156,7 @@ class GCN(object):
 
         # 3. Determine the number of categories
         if len(self.labels.size()) == 1:
-            self.n_class = len(torch.unique(self.labels))  # Single label: number of categories
+            self.n_class = int(self.labels[tvt_nids["train"]].max()) + 1  # Single label: number of categories
         else:
             self.n_class = labels.size(1)                  # Multi-label: vector length
 
@@ -97,21 +167,72 @@ class GCN(object):
 
         # 5. Constructing a sparse matrix for training
         assert sp.issparse(adj)
-        adj = sp.coo_matrix(adj) if not isinstance(adj, sp.coo_matrix) else adj
+        adj = sp.coo_matrix(adj, dtype=np.float32, copy=True)
         # Add self loop
-        adj.setdiag(1)
+        self._set_diagonal(adj)
         # Convert to PyTorch sparse matrix and do symmetric normalization
         self.adj_orig = adj  # Save the original copy first for dropEdge
         self.A = self._build_sparse_graph(adj)
 
         # 6. Constructing sparse matrix for validation/testing
         assert sp.issparse(adj_eval)
-        adj_eval = sp.coo_matrix(adj_eval) if not isinstance(adj_eval, sp.coo_matrix) else adj_eval
+        adj_eval = sp.coo_matrix(adj_eval, dtype=np.float32, copy=True)
         # Add self loop
-        adj_eval.setdiag(1)
+        self._set_diagonal(adj_eval)
         self.adj_eval_orig = adj_eval
         self.A_eval = self._build_sparse_graph(adj_eval)
 
+
+    def _set_diagonal(self, adj):
+        if self.neighbor_mix is None:
+            adj.setdiag(self.self_loop_weight)
+        else:
+            adj.setdiag(0)
+            degree = np.asarray(adj.sum(axis=1)).ravel()
+            ratio = (1.0 - self.neighbor_mix) / self.neighbor_mix
+            adj.setdiag(np.where(degree > 0, degree * ratio, 1.0))
+
+    def _refine(self, logits):
+        if self.propagation == "none" and not self.logit_adjust:
+            return logits
+        train = self.train_nid
+        targets = self.labels[train].cpu().numpy()
+        counts = np.bincount(targets, minlength=self.n_class).astype(np.float32)
+        z = logits.cpu().numpy() - self.logit_adjust * np.log(counts.clip(1))
+        if self.propagation == "none":
+            return torch.from_numpy(z).to(logits.device)
+        graph = self.adj_eval_orig.tocsr(copy=True)
+        graph.setdiag(0)
+        graph.eliminate_zeros()
+        degree = np.asarray(graph.sum(1)).ravel()
+        graph.setdiag(np.where(degree > 0, degree * 0.25, 1))
+        walk = sp.diags(1 / np.maximum(np.asarray(graph.sum(1)).ravel(), 1e-5)) @ graph
+
+        def diffuse(x, alpha):
+            values = x
+            for _ in range(10):
+                values = (1 - alpha) * x + alpha * (walk @ values)
+            return values
+
+        probs = np.exp(z - z.max(1, keepdims=True))
+        probs /= probs.sum(1, keepdims=True)
+        known = np.eye(self.n_class, dtype=np.float32)[targets]
+        if self.propagation == "labels":
+            prior = np.zeros_like(probs)
+            prior[train] = known
+            result = probs + 1.5 * diffuse(prior, 0.8)
+        elif self.propagation == "smooth":
+            probs[train] = known
+            result = diffuse(probs, 0.65)
+        elif self.propagation in ("correct", "correct_strong"):
+            residual = np.zeros_like(probs)
+            residual[train] = known - probs[train]
+            corrected = probs + 3 * diffuse(residual, 0.8)
+            corrected[train] = known
+            result = diffuse(corrected, 0.5 if self.propagation == "correct" else 0.85)
+        else:
+            raise ValueError(f"Unsupported propagation mode: {self.propagation}")
+        return torch.from_numpy(result).to(logits.device)
 
     def _build_sparse_graph(self, adj_sp):
         """
@@ -160,12 +281,12 @@ class GCN(object):
         # symmetry
         adj_new = adj_new + adj_new.T
         # Add self loop
-        adj_new.setdiag(1)
+        self._set_diagonal(adj_new)
 
         # Update self.A
         self.A = self._build_sparse_graph(adj_new)
 
-    def fit(self):
+    def fit(self, validation_only=False):
         optimizer = torch.optim.Adam(self.model.parameters(),
                                      lr=self.lr,
                                      weight_decay=self.weight_decay)
@@ -178,10 +299,20 @@ class GCN(object):
         if len(self.labels.size()) == 2:
             nc_criterion = nn.BCEWithLogitsLoss()  # multiple tags
         else:
-            nc_criterion = nn.CrossEntropyLoss()    # single label
+            counts = labels[self.train_nid].bincount(minlength=self.n_class).float()
+            weights = counts.clamp_min(1).pow(-self.class_weight)
+            nc_criterion = nn.CrossEntropyLoss(weight=weights)    # single label
 
-        best_vali_acc = 0.0
+        best_vali_acc = -1.0
         best_logits = None
+        train_idx = torch.as_tensor(self.train_nid, device=self.device)
+        val_idx = torch.as_tensor(self.val_nid, device=self.device)
+        val_labels = labels[val_idx]
+        if self.dropedge == 0:
+            features = torch.sparse.mm(A, features)
+            eval_features = torch.sparse.mm(A_eval, self.features.to(self.device))
+        else:
+            eval_features = features
 
         for epoch in range(self.epochs):
             # If dropedge is used, a new A is constructed
@@ -190,8 +321,8 @@ class GCN(object):
                 A = self.A.to(self.device)
 
             self.model.train()
-            logits = self.model(features, A)
-            loss = nc_criterion(logits[self.train_nid], labels[self.train_nid])
+            logits = self.model(features, A, precomputed=self.dropedge == 0)
+            loss = nc_criterion(logits[train_idx], labels[train_idx])
 
             optimizer.zero_grad()
             loss.backward()
@@ -200,17 +331,24 @@ class GCN(object):
             # verify
             self.model.eval()
             with torch.no_grad():
-                logits_eval = self.model(features, A_eval).cpu()
-
-            vali_accuracy, vali_precision, vali_recall, vali_f1 = self.eval_node_cls(
-                logits_eval[self.val_nid], self.labels[self.val_nid]
-            )
+                logits_eval = self.model(eval_features, A_eval, precomputed=self.dropedge == 0)
+                predicted = logits_eval[val_idx].argmax(dim=1)
+                ids = val_labels * self.n_class + predicted
+                matrix = torch.zeros(self.n_class ** 2, device=self.device)
+                matrix.scatter_add_(0, ids, torch.ones_like(ids, dtype=matrix.dtype))
+                matrix = matrix.view(self.n_class, self.n_class)
+                total = matrix.sum(0) + matrix.sum(1)
+                f1 = 2 * matrix.diag() / total.clamp_min(1)
+                vali_f1 = (f1.sum() / (total > 0).sum()).item()
+                if self.print_progress:
+                    vali_accuracy, vali_precision, vali_recall, _ = self.eval_node_cls(
+                        logits_eval[val_idx], val_labels)
             # Corresponding to the original logic, use vali_f1 as vali_acc
             vali_acc = vali_f1
 
             if self.print_progress:
                 print(f"Epoch [{epoch+1:2d}/{self.epochs}]: loss={loss.item():.4f}, "
-                      f"vali_acc={vali_acc:.4f}, vali_precision={vali_precision:.4f}, "
+                      f"vali_acc={vali_accuracy:.4f}, vali_precision={vali_precision:.4f}, "
                       f"vali_recall={vali_recall:.4f}, vali_f1={vali_f1:.4f}")
 
             # If the validation set performs better, update
@@ -219,18 +357,18 @@ class GCN(object):
                 best_logits = logits_eval
 
                 # Record the test set at the same time
-                test_accuracy, test_precision, test_recall, test_f1 = self.eval_node_cls(
-                    logits_eval[self.test_nid], self.labels[self.test_nid]
-                )
-                best_test_acc = test_accuracy
-                best_test_prec = test_precision
-                best_test_rec = test_recall
-                best_test_f1 = test_f1
                 best_epoch = epoch
-                if self.print_progress:
-                    print(" " * 20 +
-                          f"test_acc={test_accuracy:.4f}, test_prec={test_precision:.4f}, "
-                          f"test_rec={test_recall:.4f}, test_f1={test_f1:.4f}")
+            elif self.patience and epoch - best_epoch >= self.patience:
+                break
+
+        best_logits = self._refine(best_logits)
+        self.best_val_f1 = best_vali_acc
+        if validation_only:
+            validation = self.eval_node_cls(best_logits[val_idx], val_labels)
+            self.best_val_f1 = validation[3]
+            return validation
+        best_test_acc, best_test_prec, best_test_rec, best_test_f1 = self.eval_node_cls(
+            best_logits[self.test_nid], labels[self.test_nid])
 
         if self.print_progress:
             print(f"Final test result = "
@@ -307,7 +445,7 @@ class GCNLayer(nn.Module):
         XW = X @ self.weight
 
         # Sparse multiplication: (N, N) * (N, out_feats) -> (N, out_feats)
-        out = torch.sparse.mm(A, XW)
+        out = XW if A is None else torch.sparse.mm(A, XW)
 
         if self.bias is not None:
             out = out + self.bias
@@ -335,7 +473,7 @@ class GCN_model(nn.Module):
         # Output layer: The activation function can be omitted
         self.layers.append(GCNLayer(n_hidden, n_classes, activation=None, dropout=dropout))
 
-    def forward(self, X, A):
-        for layer in self.layers:
-            X = layer(X, A)
+    def forward(self, X, A, precomputed=False):
+        for i, layer in enumerate(self.layers):
+            X = layer(X, None if precomputed and i == 0 else A)
         return X

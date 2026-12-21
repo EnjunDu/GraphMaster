@@ -13,15 +13,41 @@ from transformers import (
     AutoModelForCausalLM,
     TextGenerationPipeline,
     AutoProcessor,
-    AutoModelForVision2Seq,
+    set_seed,
 )
 
-from manager_agent import ManagerAgent
+from manager_agent import ManagerAgent, save_enhanced_data_to_file
+from sentence_transformers import SentenceTransformer
 from perception_agent import GraphPerceptionAgent
 from enhancement_agent import GraphEnhancementAgent
 from evaluation_agent import GraphEvaluationAgent
 
-os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+def chat_pipeline(pipeline, direct):
+    tokenizer = pipeline.tokenizer
+
+    def generate(prompt, **kwargs):
+        prefix = ""
+        if getattr(tokenizer, "chat_template", None):
+            if direct and prompt.startswith("As a graph evaluation agent"):
+                prefix = '{"new_node_1": '
+            elif direct and prompt.startswith("# Graph Data Augmentation Task"):
+                prefix = '[{"node_id": "new_node_1", "label": '
+            elif direct and prompt.startswith("As graph manager"):
+                prefix = "Mode: "
+            prompt = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
+                                                   tokenize=False, add_generation_prompt=True)
+            if direct:
+                prompt += "</think>\n\n" if prompt.rstrip().endswith("<think>") else "<think>\n\n</think>\n\n"
+        kwargs["return_full_text"] = False
+        output = pipeline(prompt + prefix, **kwargs)
+        completion = output[0]["generated_text"].split("</think>")[-1].strip()
+        if (prefix.startswith("[") and completion.startswith("[")) or (
+                prefix.startswith("{") and completion.startswith("{")):
+            prefix = ""
+        output[0]["generated_text"] = prefix + completion
+        return output
+
+    return generate
 
 
 def main():
@@ -32,7 +58,7 @@ def main():
     parser.add_argument(
         "--gpu",
         type=str,
-        default="0,1,2,3,4,5,6,7",
+        default=os.environ.get("CUDA_VISIBLE_DEVICES", "0"),
         help="Comma-separated list of GPU indices to be used",
     )
     parser.add_argument(
@@ -50,7 +76,7 @@ def main():
     parser.add_argument(
         "--max_iterations",
         type=int,
-        default=100,
+        default=15,
         help="Max iteration loops for enhancement-evaluation",
     )
     parser.add_argument(
@@ -112,6 +138,9 @@ def main():
         default=30,
         help="Number of nodes to sample from the highest PPR score community",
     )
+    parser.add_argument("--encoder", default="sentence-transformers/all-mpnet-base-v2")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--direct", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
 
     model_key = (
@@ -122,7 +151,7 @@ def main():
     )
 
     model_mapping = {
-        "qwq": "Qwen/QwQ-32B-Preview",
+        "qwq": "Qwen/QwQ-32B",
         "deepseek": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
         "qwen": "Qwen/Qwen1.5-32B",
         "llama": "cognitivecomputations/samantha-1.1-llama-33b",
@@ -145,7 +174,7 @@ def main():
             args.model_name = model_mapping["qwq"]
 
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
-    os.environ["HF_HOME"] = args.cache_dir
+    set_seed(args.seed)
 
     visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     main_logger.info(f"[main] Visible devices: {visible_devices}")
@@ -157,13 +186,14 @@ def main():
             f"Total: {torch.cuda.mem_get_info(i)[1]/1024**3:.2f} GiB"
         )
 
-    ensure_model_downloaded(args.model_name, args.cache_dir, token=args.hf_token)
+
 
     use_qwen3_vl = "qwen3-vl-8b-instruct" in args.model_name.lower()
 
     if use_qwen3_vl:
         main_logger.info("[main] Detected Qwen3-VL-8B-Instruct, loading with AutoProcessor + AutoModelForVision2Seq(trust_remote_code=True)...")
 
+        from transformers import AutoModelForVision2Seq
         processor = AutoProcessor.from_pretrained(
             args.model_name,
             trust_remote_code=True,
@@ -188,12 +218,14 @@ def main():
         tokenizer = AutoTokenizer.from_pretrained(
             args.model_name,
             cache_dir=args.cache_dir,
+            token=args.hf_token,
         )
         model = AutoModelForCausalLM.from_pretrained(
             args.model_name,
             cache_dir=args.cache_dir,
+            token=args.hf_token,
             device_map="auto",
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            torch_dtype="auto" if torch.cuda.is_available() else torch.float32,
         )
         text_generation_pipeline = TextGenerationPipeline(
             model=model,
@@ -204,12 +236,16 @@ def main():
     main_logger.info(
         "[main] Initializing PerceptionAgent for retrieval component..."
     )
+    if args.direct is None:
+        args.direct = "qwq" in args.model_name.lower()
+    text_generation_pipeline = chat_pipeline(text_generation_pipeline, args.direct)
     perception_agent = GraphPerceptionAgent(
         data_file=args.data_file,
         llm_pipeline=text_generation_pipeline,
         max_new_tokens=args.max_tokens,
         top_percent=args.top_percent,
         sample_size=args.sample_size,
+        encoder=SentenceTransformer(args.encoder, cache_folder=args.cache_dir),
     )
 
     main_logger.info("[main] Initializing EnhancementAgent for generation component...")
@@ -247,19 +283,6 @@ def main():
     iteration_history = []
     current_data_str = None
 
-    original_data_file = args.data_file
-    enhanced_data_file = original_data_file.replace(".json", "_enhanced.json")
-    if not os.path.exists(enhanced_data_file):
-        create_enhanced_file(original_data_file, enhanced_data_file)
-        main_logger.info(
-            f"[main] Enhanced file created: {enhanced_data_file} (copied from {original_data_file})"
-        )
-    else:
-        main_logger.info(
-            f"[main] Found existing enhanced file: {enhanced_data_file}. Continuing enhancement."
-        )
-
-    args.data_file = enhanced_data_file
 
     main_logger.info("[main] Generating baseline environment report...")
     baseline_report = perception_agent.generate_environment_report(
@@ -287,7 +310,7 @@ def main():
             )
             break
 
-        cleaned_data_str = reformat_json_str(evaluated_data_str)
+        cleaned_data_str = evaluated_data_str
         main_logger.info(
             f"[main] Cleaned JSON data at iteration {iteration + 1}"
         )
@@ -305,7 +328,7 @@ def main():
         }
         iteration_history.append(iteration_data)
 
-        update_enhanced_data(enhanced_data_file, cleaned_data_str)
+
 
         result_logger.info(
             f"**************** ITERATION {iteration+1} ****************"
@@ -523,90 +546,7 @@ def update_enhanced_data(enhanced_data_file, cleaned_data_str):
         enhanced_data_file: Path to the enhanced data JSON file
         cleaned_data_str: Cleaned JSON data as string (NEW nodes only)
     """
-    main_logger = logging.getLogger("main_logger")
-    
-    if not cleaned_data_str or cleaned_data_str == "[]":
-        main_logger.warning("[main] No cleaned data to update enhanced file.")
-        return
-    
-    try:
-        new_nodes = json.loads(cleaned_data_str)
-        
-        if not isinstance(new_nodes, list):
-            main_logger.error("[main] Cleaned data is not a list")
-            return
-        
-        if len(new_nodes) == 0:
-            main_logger.warning("[main] New nodes list is empty")
-            return
-        
-        existing_data = []
-        if os.path.exists(enhanced_data_file):
-            try:
-                with open(enhanced_data_file, 'r', encoding='utf-8') as f:
-                    existing_data = json.load(f)
-                    if not isinstance(existing_data, list):
-                        existing_data = []
-                main_logger.info(f"[main] Loaded {len(existing_data)} existing nodes from enhanced file")
-            except (json.JSONDecodeError, IOError) as e:
-                main_logger.error(f"[main] Error loading existing data: {e}")
-                existing_data = []
-        
-        existing_ids = {node.get('node_id') for node in existing_data if 'node_id' in node}
-        
-        unique_new_nodes = [node for node in new_nodes if node.get('node_id') not in existing_ids]
-        
-        if len(unique_new_nodes) < len(new_nodes):
-            main_logger.warning(f"[main] Filtered out {len(new_nodes) - len(unique_new_nodes)} duplicate nodes")
-        
-        if len(unique_new_nodes) == 0:
-            main_logger.warning("[main] No unique new nodes to add")
-            return
-        
-        max_id = 0
-        for node in existing_data:
-            node_id = node.get('node_id', '')
-            if isinstance(node_id, int):
-                max_id = max(max_id, node_id)
-            elif isinstance(node_id, str):
-                numbers = re.findall(r'\d+', node_id)
-                if numbers:
-                    max_id = max(max_id, int(numbers[-1]))
-        
-        for i, node in enumerate(unique_new_nodes, start=1):
-            old_id = node.get('node_id', '')
-            new_id = f"new_node_{max_id + i}"
-            node['node_id'] = new_id
-            
-            if 'neighbors' in node:
-                updated_neighbors = []
-                for neighbor_id in node['neighbors']:
-                    found = False
-                    for j, other_node in enumerate(unique_new_nodes):
-                        if other_node.get('node_id') == neighbor_id:
-                            updated_neighbors.append(f"new_node_{max_id + j + 1}")
-                            found = True
-                            break
-                    if not found:
-                        updated_neighbors.append(neighbor_id)
-                node['neighbors'] = updated_neighbors
-        
-        combined_data = existing_data + unique_new_nodes
-        
-        with open(enhanced_data_file, 'w', encoding='utf-8') as f:
-            json.dump(combined_data, f, ensure_ascii=False, indent=2)
-        
-        main_logger.info(f"[main] Successfully updated enhanced file:")
-        main_logger.info(f"[main]   - Existing nodes: {len(existing_data)}")
-        main_logger.info(f"[main]   - New nodes added: {len(unique_new_nodes)}")
-        main_logger.info(f"[main]   - Total nodes: {len(combined_data)}")
-        
-    except json.JSONDecodeError as e:
-        main_logger.error(f"[main] Error parsing cleaned data: {e}")
-    except Exception as e:
-        main_logger.error(f"[main] Error updating enhanced data file: {e}")
-        import traceback
-        main_logger.error(f"[main] Traceback:\n{traceback.format_exc()}")
+    return save_enhanced_data_to_file(enhanced_data_file, cleaned_data_str)
 
 
 def reformat_json_str(content):
@@ -668,7 +608,7 @@ def setup_logging():
     os.makedirs("./log", exist_ok=True)
     os.makedirs("./log/log_main", exist_ok=True)
     os.makedirs("./log/log_result", exist_ok=True)
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    timestamp = time.strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}"
     main_logger = logging.getLogger("main_logger")
     main_logger.setLevel(logging.INFO)
     main_log_file = f"./log/log_main/{timestamp}.log"

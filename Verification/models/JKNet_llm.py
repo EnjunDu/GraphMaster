@@ -125,7 +125,9 @@ class JKNet():
                  weight_decay=5e-4,
                  dropout=0.5,
                  print_progress=True,
-                 dropedge=0):
+                 dropedge=0,
+                 patience=0,
+                 class_weight=0.0):
         # Initialization start time, used to observe program time consumption
         self.t = time.time()
         # learning rate
@@ -137,15 +139,17 @@ class JKNet():
         # Whether to print training progress
         self.print_progress = print_progress
         # dropedge ratio
+        self.patience = patience
+        self.class_weight = class_weight
         self.dropedge = dropedge
 
         # Configure the device to use the CPU if no GPU is available
         if not torch.cuda.is_available():
             cuda = -1
-        self.device = torch.device(f'cuda:{cuda % 8}' if cuda >= 0 else 'cpu')
+        self.device = torch.device(f'cuda:{cuda}' if cuda >= 0 else 'cpu')
 
         # Fixed random seed to ensure reproducibility (if seed>0)
-        if seed > 0:
+        if seed >= 0:
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
@@ -191,7 +195,7 @@ class JKNet():
         # Convert to COO format for easy construction of torch.sparse
         adj_coo = sp.coo_matrix(adj_norm)
         # Constructing indices
-        indices = torch.LongTensor([adj_coo.row, adj_coo.col])
+        indices = torch.from_numpy(np.stack([adj_coo.row, adj_coo.col])).long()
         # Construct values
         values = torch.FloatTensor(adj_coo.data)
         # shape
@@ -224,7 +228,7 @@ class JKNet():
         # If the label is one-dimensional (multi-classification), then the number of categories = the number of unique(labels)
         # If the label is two-dimensional (multi-label), the number of categories = label.size(1)
         if len(self.labels.size()) == 1:
-            self.n_class = len(torch.unique(self.labels))
+            self.n_class = int(self.labels[tvt_nids["train"]].max()) + 1
         else:
             self.n_class = self.labels.size(1)
 
@@ -285,7 +289,7 @@ class JKNet():
     # ☆ Model training function
     #   Need to return: best_test_acc, best_test_prec, best_test_rec, best_test_f1, best_epoch
     ############################################################################
-    def fit(self):
+    def fit(self, validation_only=False):
         # Defining the optimizer (Adam)
         optimizer = torch.optim.Adam(self.model.parameters(),
                                      lr=self.lr,
@@ -296,10 +300,12 @@ class JKNet():
         labels = self.labels.to(self.device)
 
         # Use CrossEntropyLoss as the loss function (single-label task)
-        nc_criterion = nn.CrossEntropyLoss()
+        counts = labels[self.train_nid].bincount(minlength=self.n_class).float()
+        weights = counts.clamp_min(1).pow(-self.class_weight)
+        nc_criterion = nn.CrossEntropyLoss(weight=weights)
 
         # For recording the best verification micro-f1
-        best_vali_f1 = 0.0
+        best_vali_f1 = -1.0
         # Used to save the four indicators of the corresponding test set
         best_test_acc = 0.0
         best_test_prec = 0.0
@@ -347,18 +353,14 @@ class JKNet():
             if vali_f1 > best_vali_f1:
                 best_vali_f1 = vali_f1
                 best_epoch = epoch
+                best_logits = logits_eval
+            elif self.patience and epoch - best_epoch >= self.patience:
+                break
                 # Calculate four indicators on the test set
-                test_acc, test_prec, test_rec, test_f1 = self.eval_node_cls(
-                    logits_eval[self.test_nid], labels[self.test_nid]
-                )
-                best_test_acc = test_acc
-                best_test_prec = test_prec
-                best_test_rec = test_rec
-                best_test_f1 = test_f1
-                if self.print_progress:
-                    print(f"                 test_acc: {test_acc:.4f}, "
-                          f"test_prec: {test_prec:.4f}, test_rec: {test_rec:.4f}, "
-                          f"test_f1: {test_f1:.4f}")
+        if validation_only:
+            return self.eval_node_cls(best_logits[self.val_nid], self.labels[self.val_nid])
+        best_test_acc, best_test_prec, best_test_rec, best_test_f1 = self.eval_node_cls(
+            best_logits[self.test_nid], self.labels[self.test_nid])
 
         # After the training is completed, print the final results
         if self.print_progress:

@@ -164,7 +164,9 @@ class GraphSAGE(object):
                  weight_decay=5e-4,
                  dropout=0.5,
                  print_progress=True,
-                 dropedge=0):
+                 dropedge=0,
+                 patience=0,
+                 class_weight=0.0):
         # Record the start time to count the training time
         self.t = time.time()
 
@@ -177,15 +179,17 @@ class GraphSAGE(object):
         # Whether to print the training process
         self.print_progress = print_progress
         # Whether to perform dropEdge and the ratio of dropEdge
+        self.patience = patience
+        self.class_weight = class_weight
         self.dropedge = dropedge
 
         # Device selection: If GPU is available and cuda>=0, use cuda, otherwise use cpu
         if not torch.cuda.is_available():
             cuda = -1
-        self.device = torch.device(f'cuda:{cuda%8}' if cuda >= 0 else 'cpu')
+        self.device = torch.device(f'cuda:{cuda}' if cuda >= 0 else 'cpu')
 
         # Random seed fixed (if seed>0)
-        if seed > 0:
+        if seed >= 0:
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
@@ -224,7 +228,7 @@ class GraphSAGE(object):
 
         # Determine whether it is multi-label or single-label, and determine the number of categories
         if len(self.labels.size()) == 1:
-            self.n_class = len(torch.unique(self.labels))
+            self.n_class = int(self.labels[tvt_nids["train"]].max()) + 1
         else:
             self.n_class = labels.size(1)
 
@@ -295,7 +299,7 @@ class GraphSAGE(object):
         self.A = normalize_adj(adj)
         self.A = self.A.to(self.device)
 
-    def fit(self):
+    def fit(self, validation_only=False):
         # Define the optimizer, use Adam, and have L2 regularization (weight_decay)
         optimizer = torch.optim.Adam(
             self.model.parameters(),
@@ -308,10 +312,12 @@ class GraphSAGE(object):
         labels = self.labels.to(self.device)
 
         # Single label classification, using CrossEntropyLoss
-        nc_criterion = nn.CrossEntropyLoss()
+        counts = labels[self.train_nid].bincount(minlength=self.n_class).float()
+        weights = counts.clamp_min(1).pow(-self.class_weight)
+        nc_criterion = nn.CrossEntropyLoss(weight=weights)
 
         # Used to record the best validation set accuracy
-        best_vali_acc = 0.0
+        best_vali_acc = -1.0
 
         # Store the four best test sets
         best_test_acc = 0.0
@@ -367,21 +373,14 @@ class GraphSAGE(object):
                 best_vali_acc = vali_acc
                 best_logits = logits_eval
                 best_epoch = epoch
+            elif self.patience and epoch - best_epoch >= self.patience:
+                break
 
                 # Calculate four indicators on the test set
-                test_acc, test_prec, test_rec, test_f1 = self.eval_node_cls(
-                    best_logits[self.test_nid],
-                    labels[self.test_nid].cpu()
-                )
-
-                best_test_acc = test_acc
-                best_test_prec = test_prec
-                best_test_rec = test_rec
-                best_test_f1 = test_f1
-
-                if self.print_progress:
-                    print(f"                 >>> test acc: {test_acc:.4f}, "
-                          f"prec: {test_prec:.4f}, rec: {test_rec:.4f}, f1: {test_f1:.4f}")
+        if validation_only:
+            return self.eval_node_cls(best_logits[self.val_nid], self.labels[self.val_nid])
+        best_test_acc, best_test_prec, best_test_rec, best_test_f1 = self.eval_node_cls(
+            best_logits[self.test_nid], self.labels[self.test_nid])
 
         # Print the final test results (based on the best validation set)
         if self.print_progress:

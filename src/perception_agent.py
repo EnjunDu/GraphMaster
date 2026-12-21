@@ -1,4 +1,6 @@
 import json
+from collections import Counter, defaultdict
+from sentence_transformers import SentenceTransformer
 import random
 import networkx as nx
 import matplotlib.pyplot as plt
@@ -24,7 +26,7 @@ class GraphPerceptionAgent:
                  llm_pipeline: TextGenerationPipeline,
                  max_new_tokens: int = 1024,
                  top_percent: float = 0.1,
-                 sample_size: int = 30):
+                 sample_size: int = 30, encoder=None):
         """
         :param data_file: JSON file with graph node information
         :param llm_pipeline: LLM text generation pipeline
@@ -37,6 +39,8 @@ class GraphPerceptionAgent:
         self.max_new_tokens = max_new_tokens
         self.top_percent = top_percent
         self.sample_size = sample_size
+        self.encoder = encoder if encoder is not None else SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
+        self.text_cache = {}
         self.G = None
         self.partition = {}
         self.sorted_communities = []
@@ -57,212 +61,88 @@ class GraphPerceptionAgent:
         :param data_file: Optional - rebuild graph from this file for enhanced state report
         :return: Environmental report as JSON string
         """
-        main_logger = logging.getLogger("main_logger")
-
         if data_file is not None and data_file != self.data_file:
-            main_logger.info(f"[GraphPerceptionAgent] Rebuilding graph from {data_file} for enhanced state report")
-            old_data_file = self.data_file
-            self.data_file = data_file
-            self._build_graph_from_data()
-            self._run_louvain_partition()
-            self._sort_communities_by_size()
-            defer_restore = True
-        else:
-            defer_restore = False
-
-        if self.G is None or self.G.number_of_nodes() == 0:
-            return "Graph is empty. No environment data available."
-
-        num_nodes = self.G.number_of_nodes()
-        num_edges = self.G.number_of_edges()
-        avg_degree = 2 * num_edges / num_nodes if num_nodes > 0 else 0
-        density = 2 * num_edges / (num_nodes * (num_nodes - 1)) if num_nodes > 1 else 0
-        
-        global_stats = {
-            "num_nodes": num_nodes,
-            "num_edges": num_edges,
-            "avg_degree": avg_degree,
-            "density": density
-        }
-        
-        try:
-            clustering = nx.average_clustering(self.G)
-            global_stats["clustering_coefficient"] = clustering
-            
-            connected_components = list(nx.connected_components(self.G))
-            if connected_components:
-                largest_cc = max(connected_components, key=len)
-                if len(largest_cc) > 1:
-                    subgraph = self.G.subgraph(largest_cc)
-                    avg_path_length = nx.average_shortest_path_length(subgraph)
-                    global_stats["avg_path_length"] = avg_path_length
-                
-            component_sizes = [len(c) for c in connected_components]
-            global_stats["connected_components"] = len(component_sizes)
-            global_stats["largest_component_size"] = max(component_sizes) if component_sizes else 0
-            global_stats["component_size_distribution"] = component_sizes
-        except Exception as e:
-            main_logger.warning(f"[GraphPerceptionAgent] Error computing some global metrics: {e}")
-        
-        community_stats = {}
-        for comm_id in self.sorted_communities:
-            comm_nodes = [n for n in self.partition if self.partition[n] == comm_id]
-            comm_size = len(comm_nodes)
-            comm_subgraph = self.G.subgraph(comm_nodes)
-            
-            comm_stats = {
-                "size": comm_size,
-                "internal_edges": comm_subgraph.number_of_edges(),
-                "fraction_of_graph": comm_size / num_nodes if num_nodes > 0 else 0
-            }
-            
-            internal_edges = comm_subgraph.number_of_edges()
-            total_degree = sum(self.G.degree(n) for n in comm_nodes)
-            expected_edges = (total_degree ** 2) / (2 * num_edges) if num_edges > 0 else 0
-            modularity_contribution = (internal_edges / num_edges) - (expected_edges / num_edges) if num_edges > 0 else 0
-            comm_stats["modularity_contribution"] = modularity_contribution
-            
-            community_stats[str(comm_id)] = comm_stats
-        
-        class_stats = {}
-        if require_label_distribution:
-            label_count = self._compute_label_distribution()
-            
-            for label, count in label_count.items():
-                if str(label).isdigit():
-                    label_nodes = [n for n, attr in self.G.nodes(data=True) 
-                                 if attr.get('label') == int(label)]
-                else:
-                    label_nodes = [n for n, attr in self.G.nodes(data=True) 
-                                 if attr.get('label') == label]
-                
-                label_subgraph = self.G.subgraph(label_nodes)
-                
-                class_stats[label] = {
-                    "count": count,
-                    "fraction": count / num_nodes if num_nodes > 0 else 0,
-                    "internal_edges": label_subgraph.number_of_edges(),
-                    "avg_degree": 2 * label_subgraph.number_of_edges() / count if count > 0 else 0
-                }
-                
-                class_comm_dist = {}
-                for n in label_nodes:
-                    if n in self.partition:
-                        comm = self.partition[n]
-                        class_comm_dist[str(comm)] = class_comm_dist.get(str(comm), 0) + 1
-                
-                class_stats[label]["community_distribution"] = class_comm_dist
-        
-        degree_dist = {}
-        for d in dict(self.G.degree()).values():
-            degree_dist[str(d)] = degree_dist.get(str(d), 0) + 1
-        
-        semantic_dist = {"placeholder": "Semantic distribution analysis would go here"}
-        
+            other = GraphPerceptionAgent(data_file, self.llm_pipeline, self.max_new_tokens,
+                                         self.top_percent, self.sample_size, self.encoder)
+            return other.generate_environment_report(require_label_distribution)
+        if require_label_distribution in self.reports:
+            return self.reports[require_label_distribution]
+        n, m = len(self.G), self.G.number_of_edges()
+        degrees = [d for _, d in self.G.degree()]
+        sizes = Counter(self.partition.values())
         report = {
-            "Graph": global_stats,
-            "Communities": {
-                "indices": self.sorted_communities,
-                "sizes": [len([n for n in self.partition if self.partition[n] == comm_id])
-                          for comm_id in self.sorted_communities],
-                "distribution": {str(comm_id): len([n for n in self.partition if self.partition[n] == comm_id])
-                                 for comm_id in self.sorted_communities},
-                "statistics": community_stats
-            },
-            "StructuralDistribution": {
-                "degree_distribution": degree_dist
-            },
-            "SemanticDistribution": semantic_dist
+            "Graph": {"num_nodes": n, "num_edges": m, "avg_degree": 2 * m / n,
+                      "density": nx.density(self.G), "components": nx.number_connected_components(self.G)},
+            "Communities": {"count": len(sizes), "largest": sorted(sizes.values(), reverse=True)[:10]},
+            "StructuralDistribution": {"isolates": degrees.count(0), "quartiles": np.percentile(degrees, [25, 50, 75]).tolist()},
+            "SemanticDistribution": self.semantic_stats
         }
-        
         if require_label_distribution:
-            report["LabelDistribution"] = label_count
-            report["ClassStatistics"] = class_stats
-
-        summary_prompt = f"""You are a Graph Perception Agent.
-We have analyzed a graph with {num_nodes} nodes and {num_edges} edges.
-The community detection identified the following communities:
-{json.dumps(report['Communities'], ensure_ascii=False, indent=2)}
-"""
-
-        if require_label_distribution:
-            summary_prompt += f"And here is the label distribution:\n{json.dumps(report['LabelDistribution'], ensure_ascii=False, indent=2)}\n"
-
-        summary_prompt += "Please summarize the graph's structural characteristics in a few sentences.\n"
-
-        summary = self._call_generation(summary_prompt)
-        report["Summary"] = summary.strip()
-
-        if defer_restore:
-            self.data_file = old_data_file
-            self._build_graph_from_data()
-            self._run_louvain_partition()
-            self._sort_communities_by_size()
-            main_logger.info(f"[GraphPerceptionAgent] Restored original graph from {old_data_file}")
-
-        return json.dumps(report, ensure_ascii=False, indent=2)
+            report["LabelDistribution"] = self._compute_label_distribution()
+            class_degrees = defaultdict(list)
+            for node, attrs in self.G.nodes(data=True):
+                if attrs["mask"] == "Train":
+                    class_degrees[str(attrs["label"])].append(self.G.degree(node))
+            report["ClassMeanDegree"] = {k: round(float(np.mean(v)), 3) for k, v in class_degrees.items()}
+        report["Summary"] = self._call_generation(
+            "As graph perception agent, summarize connectivity and training imbalance in one sentence. " + json.dumps(report))
+        self.reports[require_label_distribution] = json.dumps(report, ensure_ascii=False)
+        return self.reports[require_label_distribution]
 
     def _compute_label_distribution(self):
         """
         Computes label distribution across the graph.
         """
-        label_count = {}
-        for node_id in self.G.nodes:
-            label = self.G.nodes[node_id].get('label', 'unknown')
-            label_count[str(label)] = label_count.get(str(label), 0) + 1
-        return label_count
+        return dict(Counter(str(a["label"]) for _, a in self.G.nodes(data=True) if a["mask"] == "Train"))
 
     
     def _build_graph_from_data(self):
         """
         Builds graph from data file, including text embeddings for semantic analysis.
         """
-        main_logger = logging.getLogger("main_logger")
-
+        self.reports = {}
         self.G = nx.Graph()
+        with open(self.data_file, encoding="utf-8") as f:
+            nodes = json.load(f)
+        ids = {str(x["node_id"]): x["node_id"] for x in nodes}
+        if not nodes or len(ids) != len(nodes):
+            raise ValueError("Graph must contain nodes with unique IDs")
         self.node_embeddings = {}
+        self.encode_texts([x["text"] for x in nodes])
+        for x in nodes:
+            key = x["node_id"]
+            self.node_embeddings[key] = self.text_cache[x["text"]]
+            self.G.add_node(key, text=x["text"], mask=x["mask"],
+                            label=x["label"] if x["mask"] == "Train" else None)
+            self.G.add_edges_from((key, ids[str(v)]) for v in x["neighbors"])
 
-        try:
-            with open(self.data_file, "r", encoding="utf-8") as f:
-                nodes_data = json.load(f)
+    def refresh(self, path):
+        self.data_file = path
+        self._build_graph_from_data()
+        self._run_louvain_partition()
+        self._sort_communities_by_size()
 
-            for node_info in nodes_data:
-                node_id = node_info["node_id"]
-                label = node_info.get("label", "unknown")
-                mask = node_info.get("mask", "unknown")
-                neighbors = node_info.get("neighbors", [])
+    def encode_texts(self, texts):
+        missing = list(dict.fromkeys(t for t in texts if t not in self.text_cache))
+        if missing:
+            vectors = self.encoder.encode(missing, normalize_embeddings=True, show_progress_bar=False)
+            self.text_cache.update(zip(missing, vectors))
+        return np.asarray([self.text_cache[t] for t in texts])
 
-                text_content = node_info.get("text", "")
-                embedding = self._compute_text_embedding(text_content)
-                self.node_embeddings[node_id] = embedding
-
-                self.G.add_node(node_id, label=label, mask=mask)
-
-                for nbr in neighbors:
-                    self.G.add_edge(node_id, nbr)
-
-            main_logger.info(
-                f"[GraphPerceptionAgent] Graph built from {self.data_file} "
-                f"with {self.G.number_of_nodes()} nodes and {self.G.number_of_edges()} edges."
-            )
-        except FileNotFoundError:
-            main_logger.error(
-                f"[GraphPerceptionAgent] data_file={self.data_file} not found. Graph is empty."
-            )
-            self.G = nx.Graph()
-        except json.JSONDecodeError:
-            main_logger.error(
-                f"[GraphPerceptionAgent] Failed to parse JSON from {self.data_file}. Graph is empty."
-            )
-            self.G = nx.Graph()
+    def knowledge(self, sampled):
+        selected = set(sampled)
+        return json.dumps([
+            dict(node_id=u, text=self.G.nodes[u]["text"][:1100], label=self.G.nodes[u]["label"],
+                 mask="Train", neighbors=[v for v in self.G[u] if v in selected])
+            for u in sampled if self.G.nodes[u]["mask"] == "Train"
+        ], ensure_ascii=False)
 
     def _compute_text_embedding(self, text: str):
         """
         Computes text embedding vector.
         Production implementation would use a real text embedding model.
         """
-        rng = np.random.RandomState(len(text) + 2023)
-        return rng.rand(128)
+        return self.encode_texts([text])[0]
 
     def _run_louvain_partition(self, gamma: float = 0.5):
         """
@@ -271,59 +151,17 @@ The community detection identified the following communities:
         
         :param gamma: Balance between topological (1) and semantic (0) information
         """
-        main_logger = logging.getLogger("main_logger")
-
-        if self.G is None or self.G.number_of_nodes() == 0:
-            self.partition = {}
-            main_logger.warning("[GraphPerceptionAgent] Graph is empty, skip community detection.")
-            return
-
-        def cosine_sim(vec1, vec2):
-            if vec1 is None or vec2 is None:
-                return 0.0
-            dot_v = float(np.dot(vec1, vec2))
-            norm1 = float(np.linalg.norm(vec1))
-            norm2 = float(np.linalg.norm(vec2))
-            if norm1 == 0 or norm2 == 0:
-                return 0.0
-            return dot_v / (norm1 * norm2)
-
-        for (u, v) in self.G.edges():
-            if "weight" in self.G[u][v]:
-                del self.G[u][v]["weight"]
-
-        total_semantic_sim = 0
-        semantic_sims = {}
-        for (u, v) in self.G.edges():
-            emb_u = self.node_embeddings.get(u, None)
-            emb_v = self.node_embeddings.get(v, None)
-            sem_sim = cosine_sim(emb_u, emb_v)
-            semantic_sims[(u, v)] = sem_sim
-            total_semantic_sim += sem_sim
-
-        if total_semantic_sim > 0:
-            for (u, v) in semantic_sims:
-                semantic_sims[(u, v)] /= total_semantic_sim
-
-        m = self.G.number_of_edges()
-        
-        for (u, v) in self.G.edges():
-            k_u = self.G.degree(u)
-            k_v = self.G.degree(v)
-            structural_part = 1.0 - gamma * (k_u * k_v) / (2 * m) if m > 0 else 1.0
-            
-            semantic_part = (1.0 - gamma) * semantic_sims.get((u, v), 0)
-            
+        similarities = []
+        for u, v in self.G.edges():
+            sim = float(np.dot(self.node_embeddings[u], self.node_embeddings[v]))
+            similarities.append(sim)
+            structural_part = gamma
+            semantic_part = (1.0 - gamma) * max(0.0, sim)
             w_uv = max(0.001, structural_part + semantic_part)  # Ensure positive weight
             self.G[u][v]["weight"] = w_uv
-
-        try:
-            self.partition = community_louvain.best_partition(self.G, weight='weight', resolution=1.0)
-            num_communities = max(self.partition.values()) + 1 if self.partition else 0
-            main_logger.info(f"[GraphPerceptionAgent] Semantic-enriched Louvain found {num_communities} communities with gamma={gamma}.")
-        except Exception as e:
-            main_logger.error(f"[GraphPerceptionAgent] Error in semantic-enriched Louvain: {e}")
-            self.partition = {}
+        self.semantic_stats = {"mean_edge_cosine": float(np.mean(similarities)) if similarities else 0.0,
+                               "std_edge_cosine": float(np.std(similarities)) if similarities else 0.0}
+        self.partition = community_louvain.best_partition(self.G, weight="weight", random_state=42)
 
     def _sort_communities_by_size(self):
         """
@@ -350,95 +188,39 @@ The community detection identified the following communities:
         
         Followed by hierarchical stochastic diffusion sampling.
         """
-        main_logger = logging.getLogger("main_logger")
-
-        if not self.partition:
-            main_logger.info("[GraphPerceptionAgent] No partition available, so no sampling.")
+        groups = defaultdict(list)
+        for u, c in self.partition.items():
+            if self.G.nodes[u]["mask"] == "Train":
+                groups[c].append(u)
+        if not groups:
             return []
+        scores = {}
+        for c, nodes in groups.items():
+            vectors = [self.node_embeddings[u] for u in nodes]
+            scores[c] = len(nodes) * (1 + 0.5 * np.var(vectors, axis=0).sum())
+        minimum = min(scores.values())
+        seed = random.choice([c for c in scores if scores[c] == minimum])
+        self.ppr_scores = self._calculate_ppr_scores(seed)
+        return self._sample_training_nodes(self.ppr_scores, groups[seed], visualize)
 
-        community_info = []
-        community_nodes_dict = {}
-        for node, cid in self.partition.items():
-            community_nodes_dict.setdefault(cid, []).append(node)
-
-        community_semantic_variance = {}
-        for comm_id, nodes in community_nodes_dict.items():
-            if len(nodes) <= 1:
-                community_semantic_variance[comm_id] = 0
-                continue
-                
-            embeddings = [self.node_embeddings.get(node, None) for node in nodes]
-            valid_embeddings = [emb for emb in embeddings if emb is not None]
-            
-            if not valid_embeddings:
-                community_semantic_variance[comm_id] = 0
-                continue
-                
-            variance = np.mean([np.var(emb) for emb in valid_embeddings]) if valid_embeddings else 0
-            community_semantic_variance[comm_id] = variance
-
-        mu = 0.5
-        community_scores = {}
-        
-        for comm_id, nodes in community_nodes_dict.items():
-            size = len(nodes)
-            variance = community_semantic_variance.get(comm_id, 0)
-            score = size * (1 + mu * variance)
-            community_scores[comm_id] = score
-            
-            community_info.append({
-                "community_id": comm_id,
-                "num_nodes": size,
-                "semantic_variance": variance,
-                "selection_score": score
-            })
-
-        selected_community_id = min(community_scores.items(), key=lambda x: x[1])[0]
-        
-        main_logger.info(f"[GraphPerceptionAgent] Selected community ID: {selected_community_id} for semantic enhancement")
-        main_logger.info(f"[GraphPerceptionAgent] Community selection score: {community_scores[selected_community_id]:.4f}")
-
-        self.ppr_scores = self._calculate_ppr_scores(selected_community_id)
-
-        if not self.ppr_scores:
-            main_logger.warning("[GraphPerceptionAgent] No PPR scores calculated. Falling back to random sampling.")
-            sample_size = min(self.sample_size, len(self.G.nodes))
-            return random.sample(list(self.G.nodes), sample_size)
-
-        sorted_nodes = sorted(self.ppr_scores.items(), key=lambda x: x[1], reverse=True)
-
-        top_percent = self.top_percent
-        top_k = max(1, int(len(sorted_nodes) * top_percent))
-        top_nodes = [node for node, score in sorted_nodes[:top_k]]
-        
-        beta = 2.0
-        sampled_nodes = []
-        
-        for node, score in sorted_nodes[:top_k]:
-            prob = min(1.0, beta * score / sorted_nodes[0][1])
-            if random.random() < prob:
-                sampled_nodes.append(node)
-        
-        major_communities = self.sorted_communities[:min(3, len(self.sorted_communities))]
-        for comm_id in major_communities:
-            if comm_id == selected_community_id:
-                continue
-                
-            comm_nodes = [n for n, c in self.partition.items() if c == comm_id]
-            if comm_nodes:
-                sampled_nodes.append(random.choice(comm_nodes))
-        
-        if len(sampled_nodes) > self.sample_size:
-            sampled_nodes = random.sample(sampled_nodes, self.sample_size)
-        elif len(sampled_nodes) == 0:
-            sampled_nodes = [node for node, _ in sorted_nodes[:min(self.sample_size, len(sorted_nodes))]]
-        
-        main_logger.info(f"[GraphPerceptionAgent] Selected {len(sampled_nodes)} nodes using hierarchical stochastic diffusion sampling")
-
-        if visualize and sampled_nodes:
-            self._visualize_sampling(sampled_nodes)
-
-        return sampled_nodes
+    def _sample_training_nodes(self, scores, seeds, visualize):
+        train = [u for u, a in self.G.nodes(data=True) if a["mask"] == "Train"]
+        random.shuffle(train)
+        train.sort(key=lambda u: scores.get(u, 0), reverse=True)
+        k = min(len(train), self.sample_size)
+        if k == 0:
+            return []
+        pool = train[:max(k, int(self.top_percent * len(train)))]
+        peak = scores.get(train[0], 0) or 1.0
+        chosen = [u for u in pool if random.random() < min(1, 2 * scores.get(u, 0) / peak)]
+        diverse = {}
+        for u in pool:
+            diverse.setdefault(self.partition[u], u)
+        anchors = random.sample(seeds, min(len(seeds), max(1, k // 3)))
+        result = list(dict.fromkeys(anchors + list(diverse.values())[:3] + chosen + pool))[:k]
+        if visualize:
+            self._visualize_sampling(result)
+        return result
 
     def decide_label_sampling(self, target_label: int, label_target_size: int, visualize: bool = False) -> list:
         """
@@ -448,7 +230,7 @@ The community detection identified the following communities:
         where φ_imbal(c) = max_{c'} |V_{c'}|/|V_c| quantifies class imbalance.
         """
         main_logger = logging.getLogger("main_logger")
-        if not target_label or label_target_size <= 0:
+        if target_label is None or label_target_size <= 0:
             main_logger.warning("[GraphPerceptionAgent] Topological enhancement but invalid target_label or label_target_size.")
             return []
 
@@ -468,46 +250,10 @@ The community detection identified the following communities:
             main_logger.info("[GraphPerceptionAgent] We already have enough nodes for that label.")
             return []
 
-        if len(label_nodes) <= 5:
-            main_logger.info(f"[GraphPerceptionAgent] Too few nodes ({len(label_nodes)}) with label={target_label}, using all of them.")
-            if visualize and label_nodes:
-                self._visualize_sampling(label_nodes)
-            return label_nodes
-
-        personalization = {node: 0.0 for node in self.G.nodes()}
-        for node in label_nodes:
-            personalization[node] = 1.0 / len(label_nodes)
-        
-        try:
-            ppr = nx.pagerank(self.G, alpha=0.85, personalization=personalization)
-        except:
-            main_logger.warning(f"[GraphPerceptionAgent] PageRank failed, using standard sampling.")
-            sample_size = min(self.sample_size, len(label_nodes))
-            return random.sample(label_nodes, sample_size)
-        
-        sorted_nodes = [(node, score) for node, score in 
-                        sorted(ppr.items(), key=lambda x: x[1], reverse=True)
-                        if node in label_nodes]
-        
-        beta = 2.0
-        sampled_nodes = []
-        
-        for node, score in sorted_nodes:
-            prob = min(1.0, beta * score / sorted_nodes[0][1]) if sorted_nodes else 0
-            if random.random() < prob:
-                sampled_nodes.append(node)
-        
-        if not sampled_nodes:
-            sampled_nodes = [node for node, _ in sorted_nodes[:self.sample_size]]
-        elif len(sampled_nodes) > self.sample_size:
-            sampled_nodes = random.sample(sampled_nodes, self.sample_size)
-        
-        main_logger.info(f"[GraphPerceptionAgent] For label={target_label}, sampled {len(sampled_nodes)} nodes for enhancement.")
-
-        if visualize and sampled_nodes:
-            self._visualize_sampling(sampled_nodes)
-
-        return sampled_nodes
+        if not label_nodes:
+            return []
+        ppr = nx.pagerank(self.G, alpha=0.85, personalization=dict.fromkeys(label_nodes, 1.0), max_iter=300)
+        return self._sample_training_nodes(ppr, label_nodes, visualize)
 
     def _visualize_sampling(self, sampled_nodes):
         """
@@ -574,19 +320,8 @@ The community detection identified the following communities:
         """
         Calls LLM for text generation with error handling.
         """
-        main_logger = logging.getLogger("main_logger")
-        try:
-            outputs = self.llm_pipeline(
-                prompt,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=True,
-                temperature=0.7,
-                top_p=0.90
-            )
-            return outputs[0]["generated_text"].strip()
-        except Exception as e:
-            main_logger.error(f"[GraphPerceptionAgent] Error during text generation: {e}")
-            return "Error generating content. Please check the logs for details."
+        return self.llm_pipeline(prompt, max_new_tokens=min(self.max_new_tokens, 256),
+                                 return_full_text=False, do_sample=False)[0]["generated_text"].strip()
 
     def _extract_json(self, text: str) -> dict:
         """
