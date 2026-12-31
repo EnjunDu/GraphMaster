@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from sentence_transformers import SentenceTransformer
 import random
 import networkx as nx
+import matplotlib.pyplot as plt
 import community.community_louvain as community_louvain
 from transformers import TextGenerationPipeline
 import numpy as np
@@ -128,10 +129,10 @@ class GraphPerceptionAgent:
             self.text_cache.update(zip(missing, vectors))
         return np.asarray([self.text_cache[t] for t in texts])
 
-    def knowledge(self, sampled, text_limit=1100):
+    def knowledge(self, sampled):
         selected = set(sampled)
         return json.dumps([
-            dict(node_id=u, text=self.G.nodes[u]["text"][:text_limit], label=self.G.nodes[u]["label"],
+            dict(node_id=u, text=self.G.nodes[u]["text"][:1100], label=self.G.nodes[u]["label"],
                  mask="Train", neighbors=[v for v in self.G[u] if v in selected])
             for u in sampled if self.G.nodes[u]["mask"] == "Train"
         ], ensure_ascii=False)
@@ -180,7 +181,7 @@ class GraphPerceptionAgent:
             reverse=True
         )
 
-    def decide_sampling(self) -> list:
+    def decide_sampling(self, visualize: bool = False) -> list:
         """
         Implements mode-adaptive seed selection for semantic enhancement:
         C_b = argmin_i |C_i| * (1 + μ * Var({x_j : v_j ∈ C_i}))
@@ -200,31 +201,9 @@ class GraphPerceptionAgent:
         minimum = min(scores.values())
         seed = random.choice([c for c in scores if scores[c] == minimum])
         self.ppr_scores = self._calculate_ppr_scores(seed)
-        return self._sample_training_nodes(self.ppr_scores, groups[seed])
+        return self._sample_training_nodes(self.ppr_scores, groups[seed], visualize)
 
-    def coverage_sampling(self, target, reference_ids):
-        train = [u for u, a in self.G.nodes(data=True) if u in reference_ids and a["mask"] == "Train"]
-        anchors = [u for u in train if self.G.nodes[u]["label"] == target]
-        if not anchors:
-            return []
-        scores = nx.pagerank(self.G, alpha=0.85, personalization=dict.fromkeys(anchors, 1.0), max_iter=300)
-        center = np.mean([self.node_embeddings[u] for u in anchors], axis=0)
-        center /= max(np.linalg.norm(center), 1e-8)
-        peak = max(scores[u] for u in anchors) or 1.0
-        def relevance(u):
-            return 0.5 * scores[u] / peak + 0.5 * np.dot(self.node_embeddings[u], center)
-
-        anchors.sort(key=relevance, reverse=True)
-        limit = min(len(anchors), max(1, self.sample_size // 2))
-        diverse = {}
-        for u in anchors:
-            diverse.setdefault(self.partition[u], u)
-        chosen = list(dict.fromkeys([*diverse.values(), *anchors]))[:limit]
-        seen = set(chosen)
-        candidates = sorted((u for u in train if u not in seen), key=relevance, reverse=True)
-        return (chosen + candidates)[:self.sample_size]
-
-    def _sample_training_nodes(self, scores, seeds):
+    def _sample_training_nodes(self, scores, seeds, visualize):
         train = [u for u, a in self.G.nodes(data=True) if a["mask"] == "Train"]
         random.shuffle(train)
         train.sort(key=lambda u: scores.get(u, 0), reverse=True)
@@ -239,9 +218,11 @@ class GraphPerceptionAgent:
             diverse.setdefault(self.partition[u], u)
         anchors = random.sample(seeds, min(len(seeds), max(1, k // 3)))
         result = list(dict.fromkeys(anchors + list(diverse.values())[:3] + chosen + pool))[:k]
+        if visualize:
+            self._visualize_sampling(result)
         return result
 
-    def decide_label_sampling(self, target_label: int, label_target_size: int) -> list:
+    def decide_label_sampling(self, target_label: int, label_target_size: int, visualize: bool = False) -> list:
         """
         Selects nodes from minority classes for topological enhancement:
         C_b = {v_j ∈ V_train : y_j = argmax_c φ_imbal(c)}
@@ -272,7 +253,41 @@ class GraphPerceptionAgent:
         if not label_nodes:
             return []
         ppr = nx.pagerank(self.G, alpha=0.85, personalization=dict.fromkeys(label_nodes, 1.0), max_iter=300)
-        return self._sample_training_nodes(ppr, label_nodes)
+        return self._sample_training_nodes(ppr, label_nodes, visualize)
+
+    def _visualize_sampling(self, sampled_nodes):
+        """
+        Visualizes sampled nodes with PPR score information.
+        """
+        pos = nx.spring_layout(self.G, seed=42)
+        plt.figure(figsize=(12, 10))
+
+        nx.draw_networkx_nodes(self.G, pos, node_color="lightgray", node_size=50, alpha=0.6)
+
+        nx.draw_networkx_nodes(self.G, pos, nodelist=sampled_nodes, node_color="red", node_size=100, alpha=0.9)
+
+        if self.ppr_scores:
+            ppr_nodes = set(self.ppr_scores.keys()) - set(sampled_nodes)
+            if ppr_nodes:
+                ppr_values = [self.ppr_scores[node] for node in ppr_nodes]
+                nx.draw_networkx_nodes(self.G, pos, nodelist=list(ppr_nodes),
+                                       node_color=ppr_values, cmap=plt.cm.Blues,
+                                       node_size=70, alpha=0.8)
+
+                sm = plt.cm.ScalarMappable(cmap=plt.cm.Blues)
+                sm.set_array([min(ppr_values), max(ppr_values)])
+                plt.colorbar(sm, label="PPR Score")
+
+        nx.draw_networkx_edges(self.G, pos, width=0.5, alpha=0.3)
+
+        node_labels = {node: node for node in sampled_nodes}
+        nx.draw_networkx_labels(self.G, pos, labels=node_labels, font_size=8)
+
+        plt.title("Sampled Nodes with PPR Scores Visualization")
+        plt.axis("off")
+        plt.tight_layout()
+        plt.savefig("ppr_sampling_visualization.png", dpi=300)
+        plt.show()
 
     def _calculate_ppr_scores(self, community_id):
         """

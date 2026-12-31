@@ -1,10 +1,17 @@
-# GNN training
+# For evaluation
 
-Install the [runtime dependencies](../requirements.txt) from the repository root. Use the same graph JSON format as the synthesis pipeline with Train, Validation, and Test splits.
+## Requirements
 
-```sh
-python -m pip install -r requirements.txt
-python Verification/train_llm.py --dataset SubCora --data_dir data --gpu 0
+This code package was developed and tested with Python 3.7.6. Make sure all dependencies specified in the ```requirements.txt``` file are satisfied before running the model. This can be achieved by
+```
+pip install -r requirements.txt
 ```
 
-Add `--v` to train on `SubCora_enhanced.json`. Choose architectures with `--models`; use `--gpu -1` for CPU execution. Run `python Verification/train_llm.py --help` for encoder and training options.
+## Usage
+```
+python train_llm.py --dataset {the dataset name} --gpu 0 --v {if v is added, the model will automatically use dataset_enhanced dataset} --log_file {dataset.log} {other hyperparameters can be adjusted as needed}
+```
+
+
+
+**Please make sure that sentence-bert have been downloaded in ../model.**

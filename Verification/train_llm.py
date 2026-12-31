@@ -10,8 +10,7 @@ import scipy.sparse as sp
 
 from models.GCN_llm import GCN, connect_synthetic_nodes, semantic_graph
 from models.text_adaptation import adapt_encoder
-from models.presets import training_defaults, graph_settings
-from models.augmentation import augment_graph
+from models.presets import training_defaults
 from models.GAT_llm import GAT
 from models.JKNet_llm import JKNet
 from models.GSAGE_llm import GraphSAGE
@@ -75,7 +74,6 @@ def train_gnn_model(model_name, adj_orig, features, labels, tvt_nids, args):
             neighbor_mix=args.neighbor_mix,
             propagation=args.propagation,
             logit_adjust=args.logit_adjust,
-            sample_weight=getattr(args, "sample_weight", None),
             patience=args.patience,
             self_loop_weight=args.self_loop_weight,
             class_weight=args.class_weight,
@@ -190,11 +188,9 @@ if __name__ == "__main__":
     parser.add_argument('--dropedge', type=float, default=0.0, help="Edge discard ratio (supported only by some models)")
     parser.add_argument('--log_file', type=str, default='all_models', help="Log file name")
     parser.add_argument('--encoder')
-    parser.add_argument('--graph_encoder', default='Qwen/Qwen3-Embedding-4B')
     parser.add_argument('--data_dir', type=Path)
     parser.add_argument('--gnn_gpu', type=int)
-    parser.add_argument('--preset', choices=('sbert', 'selected', 'frozen', 'graph', 'graph_sbert',
-                                             'graph_static', 'graph_frozen'))
+    parser.add_argument('--preset', choices=('sbert', 'selected', 'frozen'))
     parser.add_argument('--max_length', type=int)
     parser.add_argument('--bf16', action='store_true')
     parser.add_argument('--runs', type=int, default=1)
@@ -225,9 +221,6 @@ if __name__ == "__main__":
             parser.error(str(exc))
         parser.set_defaults(**defaults)
     args = parser.parse_args()
-    policy = graph_settings(args.dataset, args.preset) if args.v else None
-    if policy and (args.models != ["GCN"] or args.tune_gcn or args.synthetic_neighbors):
-        parser.error("Graph augmentation uses the preset GCN and its own link settings")
     if args.gnn_gpu is None:
         args.gnn_gpu = args.gpu
     if min(args.runs, args.epochs, args.n_layers, args.batch_size) <= 0 or (args.patience or 0) < 0:
@@ -312,65 +305,31 @@ if __name__ == "__main__":
             raise ValueError("Enhanced data must preserve the originals and add training nodes only")
         if any(x[k] != y[k] for x, y in zip(existing, originals) for k in ("node_id", "mask", "text", "label")):
             raise ValueError("Original data or split changed")
-        if policy:
-            for old, current in zip(originals, existing):
-                neighbors = {str(i) for i in current["neighbors"] if str(i) in ids}
-                if neighbors != {str(i) for i in old["neighbors"]}:
-                    raise ValueError("Enhanced data must preserve original edges")
-            if not new:
-                raise ValueError("Graph augmentation requires new training nodes")
         node_data_sorted = existing + new
     num_nodes = len(node_data_sorted)
 
     # ============ 1.1 Generate node text vector features ============ #
     texts = [x["text"] for x in node_data_sorted]
-    fit_count = original_count if policy else num_nodes
-
-    def encode_nodes(encoder, batch):
-        vectors = get_text_embedding(texts[:fit_count], encoder, device, batch)
-        if fit_count < num_nodes:
-            extra = get_text_embedding(texts[fit_count:], encoder, device, batch)
-            vectors = torch.cat((vectors, extra))
-        return vectors.float()
-
-    base = encode_nodes(llm_model, args.batch_size) if args.retain_base else None
-    edge_base = base
-    if policy and policy.view == "base" and edge_base is None and args.adapt_epochs:
-        edge_base = encode_nodes(llm_model, 24)
-    if args.adapt_epochs or (policy and policy.view == "adapter"):
-        fit_nodes = node_data_sorted[:fit_count]
-        visible = sorted({x["label"] for x in fit_nodes if x["mask"] == "Train"})
+    base = None
+    if args.retain_base:
+        base = get_text_embedding(texts, llm_model, device, args.batch_size).float()
+    if args.adapt_epochs:
+        visible = sorted({x["label"] for x in node_data_sorted if x["mask"] == "Train"})
         indices = {label: i for i, label in enumerate(visible)}
         visible_labels = [indices.get(x["label"], -1) if x["mask"] != "Test" else -1
-                          for x in fit_nodes]
+                          for x in node_data_sorted]
         adaptation_splits = {
-            key: [i for i, node in enumerate(fit_nodes) if node["mask"] == mask]
+            key: [i for i, node in enumerate(node_data_sorted) if node["mask"] == mask]
             for key, mask in (("train", "Train"), ("val", "Validation"))
         }
-    if args.adapt_epochs:
-        epoch = adapt_encoder(llm_model, texts[:fit_count], visible_labels, adaptation_splits,
+        epoch = adapt_encoder(llm_model, texts, visible_labels, adaptation_splits,
                               args.adapt_epochs, args.batch_size, args.seed, device,
                               args.adapt_lr, adapter_rank=args.adapter_rank)
         logging.info("Selected encoder epoch %d", epoch)
-    features_list = encode_nodes(llm_model, args.batch_size)
+    features_list = get_text_embedding(texts, llm_model, device, args.batch_size)
     del llm_model
     # Concatenate into a tensor of [N, embed_dim]
     features = features_list.float()
-    auxiliary = None
-    if policy and policy.view in ("qwen", "adapter"):
-        graph_model = SentenceTransformer(args.graph_encoder, device=str(device),
-                                          model_kwargs={"torch_dtype": torch.bfloat16},
-                                          tokenizer_kwargs={"padding_side": "left"})
-        if policy.view == "adapter":
-            graph_model.max_seq_length = 384
-            epoch = adapt_encoder(graph_model, texts[:fit_count], visible_labels, adaptation_splits,
-                                  5, 24, args.seed, device, adapter_rank=16)
-            logging.info("Selected graph encoder epoch %d", epoch)
-            auxiliary = encode_nodes(graph_model, 24)
-        else:
-            graph_model.max_seq_length = 512
-            auxiliary = get_text_embedding(texts, graph_model, device, 32).float()
-        del graph_model
 
     # ============ 2. Generate tvt_nids, adj_orig, labels from JSON ============ #
     train_nids = []
@@ -416,8 +375,7 @@ if __name__ == "__main__":
 
 
     # ============ 2.1 Automatically remap labels to ensure label ranges start at 0 ============
-    original_train = [i for i in train_nids if i < fit_count]
-    unique_original_labels = sorted({labels_list[i] for i in original_train})
+    unique_original_labels = sorted({labels_list[i] for i in train_nids})
     if not set(labels_list).issubset(unique_original_labels):
         raise ValueError("Every class must be represented in the training split")
     logging.info(f"Unique labels (original): {unique_original_labels}")
@@ -469,27 +427,16 @@ if __name__ == "__main__":
         edge_features = inputs
         if run_args.center:
             parts = [base, features] if base is not None and not args.tune_gcn else [inputs]
-            parts = [torch.nn.functional.normalize(x - x[original_train].mean(0)) for x in parts]
+            parts = [torch.nn.functional.normalize(x - x[train_nids].mean(0)) for x in parts]
             inputs = torch.nn.functional.normalize(torch.cat(parts, dim=1))
         if model_name == "GCN":
             if args.center_edges:
                 edge_features = inputs
-            if policy:
-                views = {"input": inputs, "base": edge_base if edge_base is not None else features,
-                         "qwen": auxiliary, "adapter": auxiliary}
-                original = semantic_graph(adj_orig[:fit_count, :fit_count], edge_features[:fit_count],
-                                          run_args.semantic_neighbors, run_args.edge_power)
-                graph, run_args.sample_weight = augment_graph(
-                    original, adj_orig, views, labels, tvt_nids, policy)
-                logging.info("Enhanced graph has %d nodes and %d edges", graph.shape[0], graph.nnz // 2)
-            else:
-                graph = connect_synthetic_nodes(adj_orig, edge_features, original_count, args.synthetic_neighbors)
-                graph = semantic_graph(graph, edge_features, run_args.semantic_neighbors, run_args.edge_power)
+            graph = connect_synthetic_nodes(adj_orig, edge_features, original_count, args.synthetic_neighbors)
+            graph = semantic_graph(graph, edge_features, run_args.semantic_neighbors, run_args.edge_power)
         for run_args.seed in range(first_seed, first_seed + args.runs):
             logging.info("seed=%d", run_args.seed)
             trials.append(train_gnn_model(model_name, graph, inputs, labels, tvt_nids, run_args))
-        if policy:
-            del run_args.sample_weight
         means = {'model': model_name}
         for metric in ('acc', 'prec', 'rec', 'f1'):
             values = [float(t[metric]) for t in trials]

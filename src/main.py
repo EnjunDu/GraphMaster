@@ -5,6 +5,8 @@ import torch
 import re
 import logging
 import time
+import numpy as np
+import matplotlib.pyplot as plt
 
 from transformers import (
     AutoTokenizer,
@@ -99,8 +101,12 @@ def main():
         default=None,
         help="Hugging Face token for accessing gated models",
     )
+    parser.add_argument(
+        "--visualize_sampling",
+        action="store_true",
+        help="Whether to visualize the sampling result in PerceptionAgent",
+    )
     parser.add_argument("--early_stopping", type=int, default=10)
-    parser.add_argument("--coverage", action="store_true")
     parser.add_argument(
         "--enhancement_mode",
         type=str,
@@ -144,16 +150,12 @@ def main():
         .replace("33b", "")
     )
 
-    qwen3_vl_model = os.environ.get(
-        "GRAPHMASTER_QWEN3_VL_MODEL",
-        os.path.join(os.path.dirname(__file__), "..", "models", "Qwen3-VL-8B-Instruct"),
-    )
     model_mapping = {
         "qwq": "Qwen/QwQ-32B",
         "deepseek": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
         "qwen": "Qwen/Qwen1.5-32B",
         "llama": "cognitivecomputations/samantha-1.1-llama-33b",
-        "qwen3vl": qwen3_vl_model,
+        "qwen3vl": "/apdcephfs_hldy_303551921/share_303551921/hunyuan/common/Qwen3-VL-8B-Instruct/",
     }
 
     if model_key in model_mapping:
@@ -186,9 +188,7 @@ def main():
 
 
 
-    use_qwen3_vl = (
-        model_key == "qwen3vl" or "qwen3-vl-8b-instruct" in args.model_name.lower()
-    )
+    use_qwen3_vl = "qwen3-vl-8b-instruct" in args.model_name.lower()
 
     if use_qwen3_vl:
         main_logger.info("[main] Detected Qwen3-VL-8B-Instruct, loading with AutoProcessor + AutoModelForVision2Seq(trust_remote_code=True)...")
@@ -269,10 +269,10 @@ def main():
         enhancement_agent=enhancement_agent,
         evaluation_agent=evaluation_agent,
         data_file=args.data_file,
+        visualize_sampling=args.visualize_sampling,
         enhancement_mode=args.enhancement_mode,
         target_label=args.target_label,
         label_target_size=args.label_target_size,
-        coverage=args.coverage,
     )
 
     main_logger.info(
@@ -280,6 +280,7 @@ def main():
     )
     iteration = 0
     continue_flag = True
+    iteration_history = []
     current_data_str = None
 
 
@@ -315,6 +316,19 @@ def main():
         )
 
         current_mode = manager_agent.enhancement_mode
+        iteration_data = {
+            "iteration": iteration + 1,
+            "mode": current_mode,
+            "enhanced_data": cleaned_data_str,
+            "weights": {
+                "semantic": manager_agent.lambda_sem,
+                "structural": manager_agent.lambda_struct,
+                "balance": manager_agent.lambda_bal,
+            },
+        }
+        iteration_history.append(iteration_data)
+
+
 
         result_logger.info(
             f"**************** ITERATION {iteration+1} ****************"
@@ -342,6 +356,11 @@ def main():
         require_label_distribution=True
     )
 
+    if args.visualize_sampling:
+        generate_enhancement_visualization(
+            iteration_history, baseline_report, final_report
+        )
+
     result_logger.info(
         f"********* FINAL STATE AFTER {iteration} ITERATIONS *********"
     )
@@ -353,6 +372,79 @@ def main():
     main_logger.info(
         "[main] GraphMaster RAG-based enhancement pipeline completed successfully."
     )
+
+
+def generate_enhancement_visualization(
+    iteration_history, baseline_report, final_report
+):
+    """
+    Generates visualizations of the enhancement process to show progress.
+    """
+    main_logger = logging.getLogger("main_logger")
+    main_logger.info(
+        "[main] Generating enhancement process visualization..."
+    )
+
+    try:
+        iterations = [data["iteration"] for data in iteration_history]
+        modes = [data["mode"] for data in iteration_history]
+
+        sem_weights = [data["weights"]["semantic"] for data in iteration_history]
+        struct_weights = [data["weights"]["structural"] for data in iteration_history]
+        bal_weights = [data["weights"]["balance"] for data in iteration_history]
+
+        plt.figure(figsize=(10, 6))
+        plt.plot(iterations, sem_weights, "r-", label="Semantic Weight")
+        plt.plot(iterations, struct_weights, "g-", label="Structural Weight")
+        plt.plot(iterations, bal_weights, "b-", label="Balance Weight")
+        plt.xlabel("Iteration")
+        plt.ylabel("Weight Value")
+        plt.title("Evolution of Adaptive Weights in GraphMaster")
+        plt.legend()
+        plt.grid(True, linestyle="--", alpha=0.7)
+        plt.savefig(
+            "adaptive_weights_evolution.png", dpi=300, bbox_inches="tight"
+        )
+
+        baseline_data = json.loads(baseline_report)
+        final_data = json.loads(final_report)
+
+        if "LabelDistribution" in baseline_data and "LabelDistribution" in final_data:
+            baseline_labels = baseline_data["LabelDistribution"]
+            final_labels = final_data["LabelDistribution"]
+
+            labels = sorted(
+                list(set(baseline_labels.keys()) | set(final_labels.keys()))
+            )
+            baseline_counts = [
+                int(baseline_labels.get(str(label), 0)) for label in labels
+            ]
+            final_counts = [
+                int(final_labels.get(str(label), 0)) for label in labels
+            ]
+
+            plt.figure(figsize=(12, 6))
+            x = np.arange(len(labels))
+            width = 0.35
+
+            plt.bar(x - width / 2, baseline_counts, width, label="Baseline")
+            plt.bar(x + width / 2, final_counts, width, label="Final")
+
+            plt.xlabel("Label")
+            plt.ylabel("Count")
+            plt.title("Label Distribution: Baseline vs Final")
+            plt.xticks(x, labels)
+            plt.legend()
+            plt.grid(True, linestyle="--", alpha=0.5)
+            plt.savefig(
+                "label_distribution_change.png", dpi=300, bbox_inches="tight"
+            )
+
+        main_logger.info("[main] Visualizations generated and saved.")
+    except Exception as e:
+        main_logger.error(
+            f"[main] Error generating visualizations: {e}"
+        )
 
 
 def ensure_model_downloaded(model_name, cache_dir, token=None):

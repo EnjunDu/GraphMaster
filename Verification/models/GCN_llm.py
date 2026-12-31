@@ -92,8 +92,7 @@ class GCN(object):
                  class_weight=0.0,
                  neighbor_mix=None,
                  propagation="none",
-                 logit_adjust=0.0,
-                 sample_weight=None):
+                 logit_adjust=0.0):
         """
         The parameters are basically the same as before, except that the dependency on DGLGraph is removed, and the logic of L1 normalization for 1433/3703 dimensional features is removed.
         """
@@ -105,7 +104,6 @@ class GCN(object):
         self.patience = patience
         self.self_loop_weight = self_loop_weight
         self.class_weight = class_weight
-        self.sample_weight = sample_weight
         self.t = time.time()               # Recording start time
         self.lr = lr                       # learning rate
         self.weight_decay = weight_decay   # L2 regularization coefficient
@@ -299,22 +297,10 @@ class GCN(object):
         A_eval = self.A_eval.to(self.device)
 
         if len(self.labels.size()) == 2:
-            if self.sample_weight is not None:
-                raise ValueError("Node importance is only supported for single-label classification")
             nc_criterion = nn.BCEWithLogitsLoss()  # multiple tags
         else:
-            if self.sample_weight is None:
-                counts = labels[self.train_nid].bincount(minlength=self.n_class).float()
-            else:
-                if self.sample_weight.shape != (len(labels),):
-                    raise ValueError("Expected one importance weight per node")
-                importance = self.sample_weight.to(self.device, dtype=torch.float32)[self.train_nid]
-                if not torch.isfinite(importance).all() or (importance < 0).any() or importance.sum() == 0:
-                    raise ValueError("Training weights must be finite, nonnegative and have positive sum")
-                counts = labels[self.train_nid].bincount(weights=importance, minlength=self.n_class)
+            counts = labels[self.train_nid].bincount(minlength=self.n_class).float()
             weights = counts.clamp_min(1).pow(-self.class_weight)
-            if self.sample_weight is not None:
-                scale = importance * weights[labels[self.train_nid]]
             nc_criterion = nn.CrossEntropyLoss(weight=weights)    # single label
 
         best_vali_acc = -1.0
@@ -336,12 +322,7 @@ class GCN(object):
 
             self.model.train()
             logits = self.model(features, A, precomputed=self.dropedge == 0)
-            if self.sample_weight is None:
-                loss = nc_criterion(logits[train_idx], labels[train_idx])
-            else:
-                target = labels[train_idx]
-                per_node = F.cross_entropy(logits[train_idx], target, reduction="none")
-                loss = (per_node * scale).sum() / scale.sum()
+            loss = nc_criterion(logits[train_idx], labels[train_idx])
 
             optimizer.zero_grad()
             loss.backward()
